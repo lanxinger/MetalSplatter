@@ -393,7 +393,10 @@ public class SPXSceneReader: SplatSceneReader {
                 let correctedScale = scale.allFinite && scale.min() > 0 ? scale : SIMD3<Float>(1, 1, 1)
                 let correctedColor = color.isFinite && color.min() >= 0 && color.max() <= 1 ? color : SIMD3<Float>(0.5, 0.5, 0.5)
                 let correctedOpacity = opacity.isFinite && opacity >= 0 && opacity <= 1 ? opacity : 0.5
-                let correctedRotation = rotation.vector.isFinite ? rotation : simd_quatf()
+                let rotLenSq = simd_length_squared(rotation.vector)
+                let correctedRotation = (rotation.vector.isFinite && rotLenSq > 1e-12)
+                    ? rotation
+                    : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
                 
                 let correctedPoint = SplatScenePoint(
                     position: correctedPosition,
@@ -611,6 +614,9 @@ private extension SPXSceneReader {
         }
         
         let qlen = sqrt(r0*r0 + r1*r1 + r2*r2 + r3*r3)
+        guard qlen > 1e-12 && qlen.isFinite else {
+            return simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        }
         
         return simd_quatf(
             ix: Float(r1 / qlen),

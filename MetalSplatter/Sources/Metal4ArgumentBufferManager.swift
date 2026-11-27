@@ -81,7 +81,8 @@ public class Metal4ArgumentBufferManager {
         do {
             let descriptor = MTLResidencySetDescriptor()
             descriptor.label = "MetalSplatter Residency Set"
-            descriptor.initialCapacity = max(8, maxSplatCount / 4)
+            // initialCapacity is number of MTLAllocation objects, not individual splats
+            descriptor.initialCapacity = 32
 
             let set = try device.makeResidencySet(descriptor: descriptor)
             set.commit()

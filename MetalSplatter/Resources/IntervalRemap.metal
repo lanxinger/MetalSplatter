@@ -137,8 +137,8 @@ kernel void buildIntervalLookupTexture(
     texture1d<uint, access::write> lookupTexture [[texture(0)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    // Each thread handles one splat position
-    // Need to find which interval (if any) contains this global index
+    // Guard against padded grid threads past texture width
+    if (gid >= lookupTexture.get_width()) return;
 
     uint globalIndex = gid;
 

@@ -33,8 +33,8 @@ public class MetalBuffer<T>: @unchecked Sendable {
 
     public let device: MTLDevice
 
-    // Lock protecting all mutable state
-    private var lock = os_unfair_lock()
+    // Lock protecting all mutable state (heap-allocated for stable address)
+    private let lock = OSAllocatedUnfairLock<Void>()
 
     private var _capacity: Int = 0
     private var _count: Int = 0
@@ -43,40 +43,34 @@ public class MetalBuffer<T>: @unchecked Sendable {
 
     /// Current capacity of the buffer (thread-safe read)
     public var capacity: Int {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return _capacity
+        lock.withLock { _capacity }
     }
 
     /// Current number of elements in the buffer (thread-safe read/write)
     public var count: Int {
         get {
-            os_unfair_lock_lock(&lock)
-            defer { os_unfair_lock_unlock(&lock) }
-            return _count
+            lock.withLock { _count }
         }
         set {
-            os_unfair_lock_lock(&lock)
-            _count = newValue
-            os_unfair_lock_unlock(&lock)
+            lock.withLock {
+                precondition(newValue >= 0 && newValue <= _capacity,
+                             "MetalBuffer count \(newValue) out of bounds [0...\(_capacity)]")
+                _count = newValue
+            }
         }
     }
 
     /// The underlying Metal buffer.
     /// Note: Direct access should be coordinated with GPU execution via command buffer synchronization.
     public var buffer: MTLBuffer {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return _buffer
+        lock.withLockUnchecked { _buffer }
     }
 
     /// Pointer to the buffer contents.
     /// Warning: This pointer can become invalid if `setCapacity` is called concurrently.
     /// For safe access during potential resize operations, use `withLockedValues(_:)`.
     public var values: UnsafeMutablePointer<T> {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return _values
+        lock.withLockUnchecked { _values }
     }
 
     /// Execute a closure with locked access to the values pointer.
@@ -87,9 +81,18 @@ public class MetalBuffer<T>: @unchecked Sendable {
     /// - Returns: The result of the closure.
     @discardableResult
     public func withLockedValues<R>(_ body: (UnsafeMutablePointer<T>, Int) throws -> R) rethrows -> R {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return try body(_values, _count)
+        try lock.withLockUnchecked {
+            try body(_values, _count)
+        }
+    }
+
+    /// Execute a closure with locked mutable access to values, capacity, and count.
+    /// Allows high-throughput bulk writes under a single lock acquisition.
+    @discardableResult
+    public func withLockedMutableValues<R>(_ body: (UnsafeMutablePointer<T>, Int, inout Int) throws -> R) rethrows -> R {
+        try lock.withLockUnchecked {
+            try body(_values, _capacity, &_count)
+        }
     }
 
     /// Execute a closure with locked access to the Metal buffer.
@@ -99,9 +102,9 @@ public class MetalBuffer<T>: @unchecked Sendable {
     /// - Returns: The result of the closure.
     @discardableResult
     public func withLockedBuffer<R>(_ body: (MTLBuffer, Int) throws -> R) rethrows -> R {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return try body(_buffer, _count)
+        try lock.withLockUnchecked {
+            try body(_buffer, _count)
+        }
     }
 
     public init(device: MTLDevice, capacity: Int = 1) throws {
@@ -131,112 +134,109 @@ public class MetalBuffer<T>: @unchecked Sendable {
     }
 
     public func setCapacity(_ newCapacity: Int) throws {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        try lock.withLock {
+            let newCapacity = max(newCapacity, 1)
+            guard newCapacity != _capacity else { return }
+            let maxCap = self.maxCapacity
+            guard newCapacity <= maxCap else {
+                throw Error.capacityGreatedThanMaxCapacity(requested: newCapacity, max: maxCap)
+            }
 
-        let newCapacity = max(newCapacity, 1)
-        guard newCapacity != _capacity else { return }
-        let maxCap = self.maxCapacity
-        guard newCapacity <= maxCap else {
-            throw Error.capacityGreatedThanMaxCapacity(requested: newCapacity, max: maxCap)
+            // Use exponential growth strategy to reduce frequent reallocations
+            let growthTarget = newCapacity > _capacity ? max(newCapacity, _capacity * 2) : newCapacity
+            let actualNewCapacity = min(growthTarget, maxCap)
+            if growthTarget > maxCap {
+                log.warning("Requested buffer growth to \(growthTarget) exceeds device limit \(maxCap); clamping to \(actualNewCapacity)")
+            }
+
+            log.info("Allocating a new buffer of size \(MemoryLayout<T>.stride) * \(actualNewCapacity) = \(Float(MemoryLayout<T>.stride * actualNewCapacity) / (1024.0 * 1024.0))mb")
+
+            // Use shared storage mode for CPU+GPU access
+            let storageMode: MTLResourceOptions = .storageModeShared
+
+            guard let newBuffer = device.makeBuffer(length: MemoryLayout<T>.stride * actualNewCapacity,
+                                                    options: storageMode) else {
+                throw Error.bufferCreationFailed
+            }
+            let newValues = UnsafeMutableRawPointer(newBuffer.contents()).bindMemory(to: T.self, capacity: actualNewCapacity)
+            let newCount = min(_count, actualNewCapacity)
+            if newCount > 0 {
+                memcpy(newValues, _values, MemoryLayout<T>.stride * newCount)
+            }
+
+            self._capacity = actualNewCapacity
+            self._count = newCount
+            self._buffer = newBuffer
+            self._values = newValues
         }
-
-        // Use exponential growth strategy to reduce frequent reallocations
-        let growthTarget = newCapacity > _capacity ? max(newCapacity, _capacity * 2) : newCapacity
-        let actualNewCapacity = min(growthTarget, maxCap)
-        if growthTarget > maxCap {
-            log.warning("Requested buffer growth to \(growthTarget) exceeds device limit \(maxCap); clamping to \(actualNewCapacity)")
-        }
-
-        log.info("Allocating a new buffer of size \(MemoryLayout<T>.stride) * \(actualNewCapacity) = \(Float(MemoryLayout<T>.stride * actualNewCapacity) / (1024.0 * 1024.0))mb")
-
-        // Use shared storage mode for CPU+GPU access
-        let storageMode: MTLResourceOptions = .storageModeShared
-
-        guard let newBuffer = device.makeBuffer(length: MemoryLayout<T>.stride * actualNewCapacity,
-                                                options: storageMode) else {
-            throw Error.bufferCreationFailed
-        }
-        let newValues = UnsafeMutableRawPointer(newBuffer.contents()).bindMemory(to: T.self, capacity: actualNewCapacity)
-        let newCount = min(_count, actualNewCapacity)
-        if newCount > 0 {
-            memcpy(newValues, _values, MemoryLayout<T>.stride * newCount)
-        }
-
-        self._capacity = actualNewCapacity
-        self._count = newCount
-        self._buffer = newBuffer
-        self._values = newValues
     }
 
     /// Ensure the buffer has at least the specified capacity (grow-only).
     /// This is safe against concurrent capacity increases by other threads.
     public func ensureCapacity(_ minimumCapacity: Int) throws {
-        os_unfair_lock_lock(&lock)
+        try lock.withLock {
+            // Check if we already have enough capacity (another thread may have grown it)
+            guard _capacity < minimumCapacity else {
+                return
+            }
 
-        // Check if we already have enough capacity (another thread may have grown it)
-        guard _capacity < minimumCapacity else {
-            os_unfair_lock_unlock(&lock)
-            return
+            // Perform growth while holding the lock
+            let maxCap = self.maxCapacity
+            guard minimumCapacity <= maxCap else {
+                throw Error.capacityGreatedThanMaxCapacity(requested: minimumCapacity, max: maxCap)
+            }
+
+            // Use exponential growth strategy
+            let growthTarget = max(minimumCapacity, _capacity * 2)
+            let actualNewCapacity = min(growthTarget, maxCap)
+            if growthTarget > maxCap {
+                log.warning("Requested buffer growth to \(growthTarget) exceeds device limit \(maxCap); clamping to \(actualNewCapacity)")
+            }
+
+            log.info("Allocating a new buffer of size \(MemoryLayout<T>.stride) * \(actualNewCapacity) = \(Float(MemoryLayout<T>.stride * actualNewCapacity) / (1024.0 * 1024.0))mb")
+
+            guard let newBuffer = device.makeBuffer(length: MemoryLayout<T>.stride * actualNewCapacity,
+                                                    options: .storageModeShared) else {
+                throw Error.bufferCreationFailed
+            }
+            let newValues = UnsafeMutableRawPointer(newBuffer.contents()).bindMemory(to: T.self, capacity: actualNewCapacity)
+            if _count > 0 {
+                memcpy(newValues, _values, MemoryLayout<T>.stride * _count)
+            }
+
+            self._capacity = actualNewCapacity
+            self._buffer = newBuffer
+            self._values = newValues
         }
-
-        // Perform growth while holding the lock
-        let maxCap = self.maxCapacity
-        guard minimumCapacity <= maxCap else {
-            os_unfair_lock_unlock(&lock)
-            throw Error.capacityGreatedThanMaxCapacity(requested: minimumCapacity, max: maxCap)
-        }
-
-        // Use exponential growth strategy
-        let growthTarget = max(minimumCapacity, _capacity * 2)
-        let actualNewCapacity = min(growthTarget, maxCap)
-        if growthTarget > maxCap {
-            log.warning("Requested buffer growth to \(growthTarget) exceeds device limit \(maxCap); clamping to \(actualNewCapacity)")
-        }
-
-        log.info("Allocating a new buffer of size \(MemoryLayout<T>.stride) * \(actualNewCapacity) = \(Float(MemoryLayout<T>.stride * actualNewCapacity) / (1024.0 * 1024.0))mb")
-
-        guard let newBuffer = device.makeBuffer(length: MemoryLayout<T>.stride * actualNewCapacity,
-                                                options: .storageModeShared) else {
-            os_unfair_lock_unlock(&lock)
-            throw Error.bufferCreationFailed
-        }
-        let newValues = UnsafeMutableRawPointer(newBuffer.contents()).bindMemory(to: T.self, capacity: actualNewCapacity)
-        if _count > 0 {
-            memcpy(newValues, _values, MemoryLayout<T>.stride * _count)
-        }
-
-        self._capacity = actualNewCapacity
-        self._buffer = newBuffer
-        self._values = newValues
-
-        os_unfair_lock_unlock(&lock)
     }
 
     /// Assumes capacity is available
     /// Returns the index of the value
     @discardableResult
     public func append(_ element: T) -> Int {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-
-        let index = _count
-        (_values + _count).pointee = element
-        _count += 1
-        return index
+        lock.withLockUnchecked {
+            precondition(_count < _capacity, "MetalBuffer overflow: count \(_count) reached capacity \(_capacity)")
+            let index = _count
+            (_values + _count).pointee = element
+            _count += 1
+            return index
+        }
     }
 
     /// Assumes capacity is available.
     /// Returns the index of the first values.
     @discardableResult
     public func append(_ elements: [T]) -> Int {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-
-        let index = _count
-        (_values + _count).update(from: elements, count: elements.count)
-        _count += elements.count
-        return index
+        lock.withLockUnchecked {
+            precondition(_count + elements.count <= _capacity,
+                         "MetalBuffer overflow: count \(_count) + \(elements.count) exceeds capacity \(_capacity)")
+            let index = _count
+            if !elements.isEmpty {
+                (_values + _count).update(from: elements, count: elements.count)
+                _count += elements.count
+            }
+            return index
+        }
     }
 
     /// Assumes capacity is available
@@ -254,12 +254,12 @@ public class MetalBuffer<T>: @unchecked Sendable {
         }
 
         // Now lock self and append
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-
-        let index = _count
-        (_values + _count).pointee = elementToCopy
-        _count += 1
-        return index
+        return lock.withLockUnchecked {
+            precondition(_count < _capacity, "MetalBuffer overflow: count \(_count) reached capacity \(_capacity)")
+            let index = _count
+            (_values + _count).pointee = elementToCopy
+            _count += 1
+            return index
+        }
     }
 }

@@ -112,6 +112,35 @@ final class SplatEditorTests: XCTestCase {
         XCTAssertEqual(store.points[5].position, store.points[2].position)
     }
 
+    func testEditorDuplicateSelectionUndoAndRedoRestoresAfterSnapshot() async throws {
+        let renderer = try makeRenderer()
+        let editor = try await SplatEditor(points: makePoints(), renderer: renderer)
+
+        try await editor.select(
+            .rect(normalizedMin: SIMD2<Float>(0.40, 0.40), normalizedMax: SIMD2<Float>(0.60, 0.60)),
+            mode: .replace,
+            viewport: makeViewport()
+        )
+        let beforeDup = await editor.snapshot()
+        XCTAssertEqual(beforeDup.totalCount, 4)
+        XCTAssertEqual(beforeDup.selectedCount, 1)
+
+        try await editor.duplicateSelection()
+        let afterDup = await editor.snapshot()
+        XCTAssertEqual(afterDup.totalCount, 5)
+        XCTAssertEqual(afterDup.selectedCount, 1)
+
+        try await editor.undo()
+        let afterUndo = await editor.snapshot()
+        XCTAssertEqual(afterUndo.totalCount, 4)
+        XCTAssertEqual(afterUndo.selectedCount, 1)
+
+        try await editor.redo()
+        let afterRedo = await editor.snapshot()
+        XCTAssertEqual(afterRedo.totalCount, 5)
+        XCTAssertEqual(afterRedo.selectedCount, 1)
+    }
+
     func testEditableStorePreservesSceneIndicesAcrossSnapshotEdits() {
         var store = EditableSplatStore(points: makePoints(), sceneIndices: [0, 0, 1, 1])
         _ = store.applySelection(indices: [1, 2], mode: .replace)

@@ -163,6 +163,11 @@ internal class BinnedSorter {
         computeEncoder.setBytes(&rangeVar, length: MemoryLayout<Float>.size, index: 7)
         computeEncoder.setBuffer(binBuffer, offset: 0, index: 8)
 
+        guard splatCount > 0 else {
+            computeEncoder.endEncoding()
+            return
+        }
+
         let threadsPerThreadgroup = MTLSize(width: 256, height: 1, depth: 1)
         let threadgroups = MTLSize(width: (splatCount + 255) / 256, height: 1, depth: 1)
 

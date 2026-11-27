@@ -101,7 +101,11 @@ public final class GltfGaussianSplatSceneWriter: SplatSceneWriter {
 
     public func write(_ points: [SplatScenePoint]) throws {
         try SplatDataValidator.validatePoints(points)
-        self.points = points
+        if self.points == nil {
+            self.points = points
+        } else {
+            self.points?.append(contentsOf: points)
+        }
     }
 
     public func close() throws {
@@ -114,7 +118,9 @@ public final class GltfGaussianSplatSceneWriter: SplatSceneWriter {
 
         let container = try resolveContainer(for: url)
         let payloads = makeAttributePayloads(points: points)
-        let packed = try pack(payloads: payloads, binURI: container == .gltf ? url.deletingPathExtension().lastPathComponent + ".bin" : nil)
+        let rawBinFilename = url.deletingPathExtension().lastPathComponent + ".bin"
+        let encodedBinURI = rawBinFilename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawBinFilename
+        let packed = try pack(payloads: payloads, binURI: container == .gltf ? encodedBinURI : nil)
 
         switch container {
         case .gltf:
@@ -304,36 +310,44 @@ public final class GltfGaussianSplatSceneWriter: SplatSceneWriter {
     }
 
     private func encodeScalar(_ values: [Float]) -> Data {
-        var data = Data(capacity: values.count * MemoryLayout<Float>.size)
-        for value in values {
-            data.append(floatBytes(value))
+        var data = Data(count: values.count * MemoryLayout<UInt32>.size)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for (i, value) in values.enumerated() {
+                var bits = value.bitPattern.littleEndian
+                withUnsafeBytes(of: &bits) { src in
+                    (base + i * 4).copyMemory(from: src.baseAddress!, byteCount: 4)
+                }
+            }
         }
         return data
     }
 
     private func encodeVec3(_ values: [SIMD3<Float>]) -> Data {
-        var data = Data(capacity: values.count * 3 * MemoryLayout<Float>.size)
-        for value in values {
-            data.append(floatBytes(value.x))
-            data.append(floatBytes(value.y))
-            data.append(floatBytes(value.z))
+        var data = Data(count: values.count * 3 * MemoryLayout<UInt32>.size)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for (i, value) in values.enumerated() {
+                var triple = (value.x.bitPattern.littleEndian, value.y.bitPattern.littleEndian, value.z.bitPattern.littleEndian)
+                withUnsafeBytes(of: &triple) { src in
+                    (base + i * 12).copyMemory(from: src.baseAddress!, byteCount: 12)
+                }
+            }
         }
         return data
     }
 
     private func encodeVec4(_ values: [SIMD4<Float>]) -> Data {
-        var data = Data(capacity: values.count * 4 * MemoryLayout<Float>.size)
-        for value in values {
-            data.append(floatBytes(value.x))
-            data.append(floatBytes(value.y))
-            data.append(floatBytes(value.z))
-            data.append(floatBytes(value.w))
+        var data = Data(count: values.count * 4 * MemoryLayout<UInt32>.size)
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for (i, value) in values.enumerated() {
+                var quad = (value.x.bitPattern.littleEndian, value.y.bitPattern.littleEndian, value.z.bitPattern.littleEndian, value.w.bitPattern.littleEndian)
+                withUnsafeBytes(of: &quad) { src in
+                    (base + i * 16).copyMemory(from: src.baseAddress!, byteCount: 16)
+                }
+            }
         }
         return data
-    }
-
-    private func floatBytes(_ value: Float) -> Data {
-        var littleEndian = value.bitPattern.littleEndian
-        return withUnsafeBytes(of: &littleEndian) { Data($0) }
     }
 }

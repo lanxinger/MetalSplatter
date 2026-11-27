@@ -97,7 +97,6 @@ final class SplatSelectionEngine: @unchecked Sendable {
               let selectedCountBuffer,
               let queryBuffer,
               let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeComputeCommandEncoder(),
               let editStateBuffer = renderer.editStateBuffer,
               let editTransformIndexBuffer = renderer.editTransformIndexBuffer,
               let editTransformPaletteBuffer = renderer.editTransformPaletteBuffer else {
@@ -161,6 +160,11 @@ final class SplatSelectionEngine: @unchecked Sendable {
             parameters.mode = QueryMode.box.rawValue
             parameters.boxCenter = center
             parameters.boxExtents = extents
+        }
+
+        // Create compute encoder only after all throwing validation/texture uploads succeed
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw SplatEditorError.selectionEngineUnavailable
         }
 
         memcpy(queryBuffer.contents(), &parameters, MemoryLayout<QueryParameters>.stride)

@@ -44,16 +44,16 @@ inline float4 unpackRotation(uint packed) {
     float b = float((packed >> 10) & 0x3FF) / 1023.0;
     float c = float(packed & 0x3FF) / 1023.0;
 
-    // Map back from [0, 1] to [-0.707, 0.707]
+    // Map back from [0, 1] to [-1/sqrt(2), 1/sqrt(2)]
     float3 components = float3(
-        (a * 2.0 - 1.0) * 0.707,
-        (b * 2.0 - 1.0) * 0.707,
-        (c * 2.0 - 1.0) * 0.707
+        (a * 2.0f - 1.0f) * M_SQRT1_2_F,
+        (b * 2.0f - 1.0f) * M_SQRT1_2_F,
+        (c * 2.0f - 1.0f) * M_SQRT1_2_F
     );
 
     // Reconstruct largest component from unit quaternion constraint
     float sumSq = dot(components, components);
-    float largest = sqrt(max(1.0 - sumSq, 0.0));
+    float largest = sqrt(max(1.0f - sumSq, 0.0f));
 
     // Build quaternion
     float4 q;
@@ -67,7 +67,8 @@ inline float4 unpackRotation(uint packed) {
         }
     }
 
-    return q;
+    float lenSq = dot(q, q);
+    return lenSq > 1e-12f ? (q * rsqrt(lenSq)) : float4(0.0f, 0.0f, 0.0f, 1.0f);
 }
 
 // Unpack scale from 11-10-11 bits with exponential mapping
@@ -101,16 +102,12 @@ inline void quaternionScaleToCovariance(float4 quat, float3 scale, thread half3&
     // Build rotation matrix from quaternion
     float x = quat.x, y = quat.y, z = quat.z, w = quat.w;
 
-    float3x3 R;
-    R[0][0] = 1.0 - 2.0*(y*y + z*z);
-    R[0][1] = 2.0*(x*y - w*z);
-    R[0][2] = 2.0*(x*z + w*y);
-    R[1][0] = 2.0*(x*y + w*z);
-    R[1][1] = 1.0 - 2.0*(x*x + z*z);
-    R[1][2] = 2.0*(y*z - w*x);
-    R[2][0] = 2.0*(x*z - w*y);
-    R[2][1] = 2.0*(y*z + w*x);
-    R[2][2] = 1.0 - 2.0*(x*x + y*y);
+    // MSL float3x3 is column-major: R[col][row]
+    float3x3 R = float3x3(
+        float3(1.0f - 2.0f*(y*y + z*z), 2.0f*(x*y + w*z),        2.0f*(x*z - w*y)),
+        float3(2.0f*(x*y - w*z),        1.0f - 2.0f*(x*x + z*z), 2.0f*(y*z + w*x)),
+        float3(2.0f*(x*z + w*y),        2.0f*(y*z - w*x),        1.0f - 2.0f*(x*x + y*y))
+    );
 
     // Build scale matrix
     float3x3 S = float3x3(float3(scale.x, 0, 0),
@@ -228,6 +225,7 @@ kernel void streamDecompressSplats(
 
     // Calculate local index within chunk
     uint chunkStart = chunkOffsets[chunkIdx];
+    if (gid < chunkStart) return;
     uint localIdx = gid - chunkStart;
 
     if (localIdx >= header.splatCount) return;

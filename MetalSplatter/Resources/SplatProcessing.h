@@ -5,8 +5,8 @@ constant uint DebugFlagOverdraw = 1u;
 constant uint DebugFlagLodTint = 2u;
 
 float3 calcCovariance2D(float3 viewPos,
-                        packed_half3 cov3Da,
-                        packed_half3 cov3Db,
+                        float3 cov3Da,
+                        float3 cov3Db,
                         float4x4 viewMatrix,
                         float focalX,
                         float focalY,
@@ -18,6 +18,17 @@ float3 calcCovariance2D(float3 viewPos,
                         thread float &opacityScale);
 
 void decomposeCovariance(float3 cov2D, thread float2 &v1, thread float2 &v2);
+
+inline FragmentIn culledFragment(uint splatID) {
+    FragmentIn out;
+    out.position = float4(1, 1, 0, 1);
+    out.relativePosition = half2(0);
+    out.color = half4(0);
+    out.lodBand = 0;
+    out.debugFlags = 0;
+    out.splatID = splatID;
+    return out;
+}
 
 FragmentIn splatVertex(Splat splat,
                        Uniforms uniforms,

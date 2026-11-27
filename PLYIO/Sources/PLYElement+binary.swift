@@ -38,21 +38,27 @@ extension PLYElement {
                 guard remainingBytes >= countType.byteWidth else {
                     return nil
                 }
-                // Safely extract count - return nil if countType is not an integer type
+                // Fail immediately on permanently invalid list counts instead of buffering to EOF.
                 guard let countValue = PLYElement.Property.decodeBinaryPrimitive(type: countType, from: body, at: offset, bigEndian: bigEndian).uint64Value else {
-                    return nil
+                    throw BinaryParseError.invalidData
                 }
                 // Validate count is reasonable (max 100M elements to prevent DoS)
                 guard countValue <= 100_000_000 else {
-                    return nil
+                    throw BinaryParseError.invalidData
                 }
                 let count = Int(countValue)
 
                 // Use checked arithmetic to prevent integer overflow
                 let valueByteWidth = valueType.byteWidth
-                guard let listDataSize = count.multipliedReportingOverflow(by: valueByteWidth).overflow ? nil : count * valueByteWidth,
-                      let totalSize = listDataSize.addingReportingOverflow(countType.byteWidth).overflow ? nil : listDataSize + countType.byteWidth,
-                      remainingBytes >= totalSize else {
+                let (listDataSize, overflow1) = count.multipliedReportingOverflow(by: valueByteWidth)
+                guard !overflow1 else {
+                    throw BinaryParseError.invalidData
+                }
+                let (totalSize, overflow2) = listDataSize.addingReportingOverflow(countType.byteWidth)
+                guard !overflow2 else {
+                    throw BinaryParseError.invalidData
+                }
+                guard remainingBytes >= totalSize else {
                     return nil
                 }
 
@@ -201,11 +207,11 @@ fileprivate extension PLYElement.Property {
                                                             actual: self)
         }
 
-        guard listCount < countType.maxIntValue else {
-            throw PLYElement.BinaryEncodeError.listCountTypeOverflow(countType, actualListCount: listCount)
-        }
         guard countType.isInteger else {
             throw PLYElement.BinaryEncodeError.invalidListCountType(countType)
+        }
+        guard listCount >= 0 && UInt64(listCount) <= UInt64(countType.maxIntValue) else {
+            throw PLYElement.BinaryEncodeError.listCountTypeOverflow(countType, actualListCount: listCount)
         }
 
         let countSize: Int

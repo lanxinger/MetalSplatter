@@ -164,8 +164,8 @@ inline bool projectEditableSplat(float3 worldPosition,
 
     float opacityScale = 1.0f;
     float3 cov2D = calcCovariance2D(viewPosition,
-                                    covA,
-                                    covB,
+                                    float3(covA),
+                                    float3(covB),
                                     params.viewMatrix,
                                     params.focalX,
                                     params.focalY,
@@ -178,7 +178,7 @@ inline bool projectEditableSplat(float3 worldPosition,
     float2 axis1;
     float2 axis2;
     decomposeCovariance(cov2D, axis1, axis2);
-    float pixelRadius = max(length(axis1 + axis2), length(axis1 - axis2)) * kBoundsRadius;
+    float pixelRadius = fast::sqrt(dot(axis1, axis1) + dot(axis2, axis2)) * float(kBoundsRadius);
     projectedRadius = max(pixelRadius / float(min(params.screenSize.x, params.screenSize.y)), 0.008f);
 
     if (normalized.x + projectedRadius < 0.0f ||
@@ -316,6 +316,15 @@ kernel void pickNearestEditableSplat(constant Splat *splats [[buffer(0)]],
     while (reductionWidth * 2 <= threadCount) {
         reductionWidth *= 2;
     }
+
+    // Fold any non-power-of-2 tail elements [reductionWidth, threadCount) into [0, threadCount - reductionWidth)
+    if (tid + reductionWidth < threadCount) {
+        if (localDistances[tid + reductionWidth] < localDistances[tid]) {
+            localDistances[tid] = localDistances[tid + reductionWidth];
+            localIndices[tid] = localIndices[tid + reductionWidth];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = reductionWidth / 2; stride > 0; stride >>= 1) {
         if (tid < stride && localDistances[tid + stride] < localDistances[tid]) {

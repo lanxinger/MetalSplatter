@@ -207,7 +207,9 @@ public class ARBackgroundRenderer: NSObject {
     
     private func updateTextures(_ frame: ARFrame) {
         guard CVPixelBufferGetPlaneCount(frame.capturedImage) == 2 else { return }
-        
+
+        CVMetalTextureCacheFlush(capturedImageTextureCache, 0)
+
         capturedImageTextureY = createTexture(
             fromPixelBuffer: frame.capturedImage,
             pixelFormat: .r8Unorm,

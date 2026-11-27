@@ -215,6 +215,7 @@ public class SplatRenderer: @unchecked Sendable {
     
     private var computeDepthsPipelineState: MTLComputePipelineState?
     private var computeDistancesPipelineState: MTLComputePipelineState?
+    private var computeDistancesNoEditPipelineState: MTLComputePipelineState?
     private var frustumCullPipelineState: MTLComputePipelineState?
     private var frustumCullNoEditPipelineState: MTLComputePipelineState?
     
@@ -251,6 +252,7 @@ public class SplatRenderer: @unchecked Sendable {
     // Cached bounds - computed once on GPU, reused until splats change
     private var cachedBounds: (min: SIMD3<Float>, max: SIMD3<Float>)?
     private var boundsDirty = true
+    private var boundsRevision: UInt64 = 0
     private var boundsComputationInProgress = false
     private let boundsLock = NSLock()
     
@@ -776,10 +778,12 @@ public class SplatRenderer: @unchecked Sendable {
     internal var singleStageDepthState: MTLDepthStencilState?
     internal var selectionOutlinePipelineState: MTLRenderPipelineState?
     internal var selectionOutlineDepthState: MTLDepthStencilState?
+    internal var selectionOutlineReverseZDepthState: MTLDepthStencilState?
     // Dithered transparency pipeline (order-independent, no sorting required)
     private var ditheredPipelineState: MTLRenderPipelineState?
     private var ditheredEditingPipelineState: MTLRenderPipelineState?
     private var ditheredDepthState: MTLDepthStencilState?
+    private var ditheredReverseZDepthState: MTLDepthStencilState?
     // Multi-stage pipeline
     private var initializePipelineState: MTLRenderPipelineState?
     internal var drawSplatPipelineState: MTLRenderPipelineState?
@@ -812,6 +816,7 @@ public class SplatRenderer: @unchecked Sendable {
     // Debug AABB rendering
     private var debugAABBPipelineState: MTLRenderPipelineState?
     private var debugAABBDepthState: MTLDepthStencilState?
+    private var debugAABBReverseZDepthState: MTLDepthStencilState?
     private var aabbVertexBuffer: MTLBuffer?
     private var aabbIndexBuffer: MTLBuffer?
 
@@ -868,8 +873,8 @@ public class SplatRenderer: @unchecked Sendable {
     /// Ordered queue of pending color updates (FIFO)
     private var pendingColorUpdates: [PendingColorUpdate] = []
 
-    /// Lock protecting pending color update queue
-    private var pendingColorUpdateLock = os_unfair_lock()
+    /// Lock protecting pending color update queue (heap-allocated for stable address)
+    private let pendingColorUpdateLock = OSAllocatedUnfairLock<Void>()
 
     typealias IndexType = UInt32
     
@@ -1331,6 +1336,9 @@ public class SplatRenderer: @unchecked Sendable {
                 throw SplatRendererError.failedToLoadShaderFunction(name: "computeSplatDistances")
             }
             computeDistancesPipelineState = try device.makeComputePipelineState(function: computeFunction)
+            if let noEditFunction = library.makeFunction(name: "computeSplatDistancesNoEdit") {
+                computeDistancesNoEditPipelineState = try device.makeComputePipelineState(function: noEditFunction)
+            }
         } catch {
             Self.log.error("Failed to create compute pipeline state: \(error)")
         }
@@ -1538,8 +1546,7 @@ public class SplatRenderer: @unchecked Sendable {
         lastAppliedAnimationTime = nil
         
         // Invalidate cached bounds
-        cachedBounds = nil
-        boundsDirty = true
+        invalidateBounds(clearCache: true)
         invalidatePrecomputedData()  // Invalidate TensorOps cache
         
         // Acquire fresh small buffers from pools
@@ -1598,9 +1605,11 @@ public class SplatRenderer: @unchecked Sendable {
         singleStageDepthState = nil
         selectionOutlinePipelineState = nil
         selectionOutlineDepthState = nil
+        selectionOutlineReverseZDepthState = nil
         ditheredPipelineState = nil
         ditheredEditingPipelineState = nil
         ditheredDepthState = nil
+        ditheredReverseZDepthState = nil
         initializePipelineState = nil
         drawSplatPipelineState = nil
         drawSplatEditingPipelineState = nil
@@ -1687,7 +1696,10 @@ public class SplatRenderer: @unchecked Sendable {
             selectionOutlinePipelineState = try buildSelectionOutlinePipelineState()
         }
         if selectionOutlineDepthState == nil {
-            selectionOutlineDepthState = try buildSelectionOutlineDepthState()
+            selectionOutlineDepthState = try buildSelectionOutlineDepthState(reverseZ: false)
+        }
+        if selectionOutlineReverseZDepthState == nil {
+            selectionOutlineReverseZDepthState = try buildSelectionOutlineDepthState(reverseZ: true)
         }
     }
 
@@ -1793,9 +1805,30 @@ public class SplatRenderer: @unchecked Sendable {
         return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
     }
 
-    private func buildSelectionOutlineDepthState() throws -> MTLDepthStencilState {
+    internal static func isReverseZProjection(_ projectionMatrix: simd_float4x4) -> Bool {
+        let m22 = projectionMatrix[2][2]
+        let m32 = projectionMatrix[3][2]
+        let m23 = projectionMatrix[2][3]
+        let m33 = projectionMatrix[3][3]
+        if m23 < -1e-6 {
+            // Right-handed perspective projection: standard-Z has m32 < 0, reverse-Z has m32 > 0
+            return m32 > 0
+        }
+        if abs(m23) < 1e-6 && abs(m33 - 1) < 1e-6 {
+            // Right-handed orthographic projection: reverse-Z maps near->1, far->0 (m22 > 0, m32 > 0)
+            return m22 > 0 && m32 > 0
+        }
+        return false
+    }
+
+    internal func selectionOutlineDepthState(for viewports: [ViewportDescriptor]) -> MTLDepthStencilState? {
+        let reverseZ = viewports.first.map { Self.isReverseZProjection($0.projectionMatrix) } ?? false
+        return reverseZ ? selectionOutlineReverseZDepthState : selectionOutlineDepthState
+    }
+
+    private func buildSelectionOutlineDepthState(reverseZ: Bool) throws -> MTLDepthStencilState {
         let depthStateDescriptor = MTLDepthStencilDescriptor()
-        depthStateDescriptor.depthCompareFunction = .lessEqual
+        depthStateDescriptor.depthCompareFunction = reverseZ ? .greaterEqual : .lessEqual
         depthStateDescriptor.isDepthWriteEnabled = false
         guard let depthState = device.makeDepthStencilState(descriptor: depthStateDescriptor) else {
             throw SplatRendererError.failedToCreateDepthStencilState
@@ -1813,7 +1846,10 @@ public class SplatRenderer: @unchecked Sendable {
             ditheredEditingPipelineState = try buildDitheredPipelineState(editing: true)
         }
         if ditheredDepthState == nil {
-            ditheredDepthState = try buildDitheredDepthState()
+            ditheredDepthState = try buildDitheredDepthState(reverseZ: false)
+        }
+        if ditheredReverseZDepthState == nil {
+            ditheredReverseZDepthState = try buildDitheredDepthState(reverseZ: true)
         }
     }
 
@@ -1845,10 +1881,10 @@ public class SplatRenderer: @unchecked Sendable {
         return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
     }
 
-    private func buildDitheredDepthState() throws -> MTLDepthStencilState {
+    private func buildDitheredDepthState(reverseZ: Bool) throws -> MTLDepthStencilState {
         let depthStateDescriptor = MTLDepthStencilDescriptor()
         // Dithered mode: use depth testing for proper occlusion (since we're order-independent)
-        depthStateDescriptor.depthCompareFunction = .less
+        depthStateDescriptor.depthCompareFunction = reverseZ ? .greater : .less
         depthStateDescriptor.isDepthWriteEnabled = true
         guard let depthState = device.makeDepthStencilState(descriptor: depthStateDescriptor) else {
             throw SplatRendererError.failedToCreateDepthStencilState
@@ -1955,7 +1991,8 @@ public class SplatRenderer: @unchecked Sendable {
     private func buildDebugAABBPipelineStateIfNeeded() throws {
         guard debugAABBPipelineState == nil else { return }
         debugAABBPipelineState = try buildDebugAABBPipelineState()
-        debugAABBDepthState = try buildDebugAABBDepthState()
+        debugAABBDepthState = try buildDebugAABBDepthState(reverseZ: false)
+        debugAABBReverseZDepthState = try buildDebugAABBDepthState(reverseZ: true)
     }
 
     private func buildDebugAABBPipelineState() throws -> MTLRenderPipelineState {
@@ -1979,9 +2016,9 @@ public class SplatRenderer: @unchecked Sendable {
         return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
     }
 
-    private func buildDebugAABBDepthState() throws -> MTLDepthStencilState {
+    private func buildDebugAABBDepthState(reverseZ: Bool) throws -> MTLDepthStencilState {
         let depthStateDescriptor = MTLDepthStencilDescriptor()
-        depthStateDescriptor.depthCompareFunction = .less
+        depthStateDescriptor.depthCompareFunction = reverseZ ? .greater : .less
         depthStateDescriptor.isDepthWriteEnabled = false // Don't write depth, just test
         guard let depthState = device.makeDepthStencilState(descriptor: depthStateDescriptor) else {
             throw SplatRendererError.failedToCreateDepthStencilState
@@ -1990,16 +2027,16 @@ public class SplatRenderer: @unchecked Sendable {
     }
 
     private func setupAABBBuffers(min: SIMD3<Float>, max: SIMD3<Float>) {
-        // Define 8 vertices of the bounding box
-        let vertices: [SIMD3<Float>] = [
-            SIMD3(min.x, min.y, min.z), // 0
-            SIMD3(max.x, min.y, min.z), // 1
-            SIMD3(max.x, max.y, min.z), // 2
-            SIMD3(min.x, max.y, min.z), // 3
-            SIMD3(min.x, min.y, max.z), // 4
-            SIMD3(max.x, min.y, max.z), // 5
-            SIMD3(max.x, max.y, max.z), // 6
-            SIMD3(min.x, max.y, max.z), // 7
+        // Define 8 vertices of the bounding box using MTLPackedFloat3 (12-byte stride matching packed_float3 in DebugAABB.metal)
+        let vertices: [MTLPackedFloat3] = [
+            MTLPackedFloat3Make(min.x, min.y, min.z), // 0
+            MTLPackedFloat3Make(max.x, min.y, min.z), // 1
+            MTLPackedFloat3Make(max.x, max.y, min.z), // 2
+            MTLPackedFloat3Make(min.x, max.y, min.z), // 3
+            MTLPackedFloat3Make(min.x, min.y, max.z), // 4
+            MTLPackedFloat3Make(max.x, min.y, max.z), // 5
+            MTLPackedFloat3Make(max.x, max.y, max.z), // 6
+            MTLPackedFloat3Make(min.x, max.y, max.z), // 7
         ]
 
         // Define 12 edges (24 indices for lines)
@@ -2012,13 +2049,15 @@ public class SplatRenderer: @unchecked Sendable {
             0, 4,  1, 5,  2, 6,  3, 7
         ]
 
-        let vertexBufferSize = vertices.count * MemoryLayout<SIMD3<Float>>.stride
+        let vertexBufferSize = vertices.count * MemoryLayout<MTLPackedFloat3>.stride
         aabbVertexBuffer = device.makeBuffer(bytes: vertices, length: vertexBufferSize, options: .storageModeShared)
         aabbVertexBuffer?.label = "AABB Vertex Buffer"
 
-        let indexBufferSize = indices.count * MemoryLayout<UInt16>.stride
-        aabbIndexBuffer = device.makeBuffer(bytes: indices, length: indexBufferSize, options: .storageModeShared)
-        aabbIndexBuffer?.label = "AABB Index Buffer"
+        if aabbIndexBuffer == nil {
+            let indexBufferSize = indices.count * MemoryLayout<UInt16>.stride
+            aabbIndexBuffer = device.makeBuffer(bytes: indices, length: indexBufferSize, options: .storageModeShared)
+            aabbIndexBuffer?.label = "AABB Index Buffer"
+        }
     }
 
     public func ensureAdditionalCapacity(_ pointCount: Int) throws {
@@ -2347,7 +2386,7 @@ public class SplatRenderer: @unchecked Sendable {
     internal func replaceAllSplats(with points: [SplatScenePoint],
                                    sceneCounts: [Int]? = nil,
                                    sceneIndices: [UInt32]? = nil) throws {
-        try ensureAdditionalCapacity(points.count)
+        try splatBuffer.ensureCapacity(max(points.count, 1))
         discardPendingColorUpdates()
         splatBuffer.count = 0
         splatBuffer.append(points.map { Splat($0) })
@@ -2364,10 +2403,12 @@ public class SplatRenderer: @unchecked Sendable {
         resetEditingTracking()
         if hadEditingResourcesAllocated {
             try ensureEditingResources(pointCount: points.count)
-            // The tracking just reset says nothing is edited, so the states have to agree, or a
-            // splat stays deleted without the renderer hiding it, and no later change is noticed.
+            // The tracking just reset says nothing is edited, so the states and transforms have to agree.
             if let editStateBuffer {
                 memset(editStateBuffer.contents(), 0, stateLength(for: points.count))
+            }
+            if let editTransformIndexBuffer {
+                memset(editTransformIndexBuffer.contents(), 0, max(points.count, 1) * MemoryLayout<UInt16>.stride)
             }
         }
         try initializeIdentitySortedIndices()
@@ -2522,10 +2563,10 @@ public class SplatRenderer: @unchecked Sendable {
 
         // Stage the update to avoid CPU/GPU race on shared buffer.
         // Full update clears pending queue since it overwrites everything.
-        os_unfair_lock_lock(&pendingColorUpdateLock)
-        pendingColorUpdates.removeAll()
-        pendingColorUpdates.append(.full(colors))
-        os_unfair_lock_unlock(&pendingColorUpdateLock)
+        pendingColorUpdateLock.withLock {
+            pendingColorUpdates.removeAll()
+            pendingColorUpdates.append(.full(colors))
+        }
 
         // Mark only colors as dirty, NOT geometry
         colorsDirty = true
@@ -2553,9 +2594,9 @@ public class SplatRenderer: @unchecked Sendable {
             return
         }
 
-        os_unfair_lock_lock(&pendingColorUpdateLock)
-        pendingColorUpdates.append(.range(colors, range))
-        os_unfair_lock_unlock(&pendingColorUpdateLock)
+        pendingColorUpdateLock.withLock {
+            pendingColorUpdates.append(.range(colors, range))
+        }
 
         colorsDirty = true
         invalidateRender()
@@ -2573,28 +2614,29 @@ public class SplatRenderer: @unchecked Sendable {
             return
         }
 
-        os_unfair_lock_lock(&pendingColorUpdateLock)
-        pendingColorUpdates.append(.single(color, index))
-        os_unfair_lock_unlock(&pendingColorUpdateLock)
+        pendingColorUpdateLock.withLock {
+            pendingColorUpdates.append(.single(color, index))
+        }
 
         colorsDirty = true
         invalidateRender()
     }
 
     private func discardPendingColorUpdates() {
-        os_unfair_lock_lock(&pendingColorUpdateLock)
-        pendingColorUpdates.removeAll()
-        os_unfair_lock_unlock(&pendingColorUpdateLock)
+        pendingColorUpdateLock.withLock {
+            pendingColorUpdates.removeAll()
+        }
     }
 
     /// Applies any pending color updates to the splat buffer in FIFO order.
     /// Must be called at render start, before any GPU work that reads from splatBuffer.
     /// This ensures CPU writes complete before GPU reads begin.
     private func applyPendingColorUpdates() {
-        os_unfair_lock_lock(&pendingColorUpdateLock)
-        let updates = pendingColorUpdates
-        pendingColorUpdates.removeAll()
-        os_unfair_lock_unlock(&pendingColorUpdateLock)
+        let updates = pendingColorUpdateLock.withLock { () -> [PendingColorUpdate] in
+            let current = pendingColorUpdates
+            pendingColorUpdates.removeAll()
+            return current
+        }
 
         guard !updates.isEmpty else { return }
 
@@ -2653,13 +2695,24 @@ public class SplatRenderer: @unchecked Sendable {
         }
     }
 
+    private func invalidateBounds(clearCache: Bool = false) {
+        boundsLock.lock()
+        boundsDirty = true
+        boundsRevision &+= 1
+        if clearCache {
+            cachedBounds = nil
+        }
+        boundsLock.unlock()
+        aabbVertexBuffer = nil
+    }
+
     /// Marks that geometry has changed and requires re-sorting and bounds update.
     /// Called internally when positions or covariance values are modified.
     private func markGeometryDirty() {
         geometryDirty = true
         frustumCullDirtyDueToData = true
         markSortDataDirty()
-        boundsDirty = true
+        invalidateBounds()
         animationDirty = true
         invalidatePrecomputedData()
         invalidateRender()
@@ -2668,7 +2721,7 @@ public class SplatRenderer: @unchecked Sendable {
     internal func markAnimationDependentDataDirty() {
         frustumCullDirtyDueToData = true
         markSortDataDirty()
-        boundsDirty = true
+        invalidateBounds()
         invalidatePrecomputedData()
         invalidateRender()
     }
@@ -2756,10 +2809,11 @@ public class SplatRenderer: @unchecked Sendable {
             return
         }
         boundsComputationInProgress = true
+        let revision = boundsRevision
         boundsLock.unlock()
 
         // First try GPU async computation
-        if calculateBoundsGPUAsync() {
+        if calculateBoundsGPUAsync(revision: revision) {
             return  // GPU computation started
         }
 
@@ -2769,7 +2823,7 @@ public class SplatRenderer: @unchecked Sendable {
             let bounds = self.calculateBoundsCPU()
 
             self.boundsLock.lock()
-            if let bounds = bounds {
+            if let bounds = bounds, self.boundsRevision == revision {
                 self.cachedBounds = bounds
                 self.boundsDirty = false
             }
@@ -2781,7 +2835,7 @@ public class SplatRenderer: @unchecked Sendable {
     /// GPU-accelerated bounds computation using SIMD-group parallel reduction (async version).
     /// Uses simd_min/simd_max for 32x fewer atomic operations than naive approach.
     /// Returns true if GPU computation was started, false if GPU is unavailable.
-    private func calculateBoundsGPUAsync() -> Bool {
+    private func calculateBoundsGPUAsync(revision: UInt64) -> Bool {
         guard let computePipeline = computeBoundsPipelineState,
               let resetPipeline = resetBoundsPipelineState,
               let minBuffer = boundsMinBuffer,
@@ -2795,25 +2849,18 @@ public class SplatRenderer: @unchecked Sendable {
             return false
         }
 
-        // Step 1: Reset atomic bounds to initial values
-        guard let resetEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            Self.log.warning("Failed to create compute encoder for reset bounds")
-            return false
-        }
-        resetEncoder.label = "Reset Bounds Atomics"
-        resetEncoder.setComputePipelineState(resetPipeline)
-        resetEncoder.setBuffer(minBuffer, offset: 0, index: 0)
-        resetEncoder.setBuffer(maxBuffer, offset: 0, index: 1)
-        resetEncoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-        resetEncoder.endEncoding()
-
-        // Step 2: Compute bounds with SIMD-group parallel reduction
+        // Single serial compute encoder for reset + parallel reduction
         guard let computeEncoder = commandBuffer.makeComputeCommandEncoder() else {
             Self.log.warning("Failed to create compute encoder for bounds computation")
             return false
         }
         computeEncoder.label = "Compute Bounds Parallel"
+        computeEncoder.setComputePipelineState(resetPipeline)
+        computeEncoder.setBuffer(minBuffer, offset: 0, index: 0)
+        computeEncoder.setBuffer(maxBuffer, offset: 0, index: 1)
+        computeEncoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
         computeEncoder.setComputePipelineState(computePipeline)
         computeEncoder.setBuffer(activeSplatBufferForRendering.buffer, offset: 0, index: 0)
 
@@ -2828,24 +2875,21 @@ public class SplatRenderer: @unchecked Sendable {
         computeEncoder.endEncoding()
 
         // Execute asynchronously with completion handler
-        // Note: We capture self weakly and re-access the instance buffers in the completion handler.
-        // This is safe because boundsMinBuffer/boundsMaxBuffer are instance properties with storageModeShared.
-        commandBuffer.addCompletedHandler { [weak self] _ in
+        commandBuffer.addCompletedHandler { [weak self] buffer in
             guard let self = self,
                   let minBuf = self.boundsMinBuffer,
                   let maxBuf = self.boundsMaxBuffer else { return }
 
-            // Read results from GPU
-            let minPtr = minBuf.contents().bindMemory(to: Float.self, capacity: 3)
-            let maxPtr = maxBuf.contents().bindMemory(to: Float.self, capacity: 3)
-            let minBounds = SIMD3<Float>(minPtr[0], minPtr[1], minPtr[2])
-            let maxBounds = SIMD3<Float>(maxPtr[0], maxPtr[1], maxPtr[2])
-
             self.boundsLock.lock()
-            // Validate bounds (check for infinity which indicates no valid splats)
-            if !minBounds.x.isInfinite && !maxBounds.x.isInfinite {
-                self.cachedBounds = (min: minBounds, max: maxBounds)
-                self.boundsDirty = false
+            if buffer.status == .completed && self.boundsRevision == revision {
+                let minPtr = minBuf.contents().bindMemory(to: Float.self, capacity: 3)
+                let maxPtr = maxBuf.contents().bindMemory(to: Float.self, capacity: 3)
+                let minBounds = SIMD3<Float>(minPtr[0], minPtr[1], minPtr[2])
+                let maxBounds = SIMD3<Float>(maxPtr[0], maxPtr[1], maxPtr[2])
+                if minBounds.x.isFinite && maxBounds.x.isFinite {
+                    self.cachedBounds = (min: minBounds, max: maxBounds)
+                    self.boundsDirty = false
+                }
             }
             self.boundsComputationInProgress = false
             self.boundsLock.unlock()
@@ -2983,15 +3027,19 @@ public class SplatRenderer: @unchecked Sendable {
                              totalSplatCount: UInt32? = nil) -> Uniforms {
         let proj00 = viewport.projectionMatrix[0][0]
         let proj11 = viewport.projectionMatrix[1][1]
-        let focalX = Float(viewport.screenSize.x) * proj00 / 2
-        let focalY = Float(viewport.screenSize.y) * proj11 / 2
-        let tanHalfFovX = 1 / proj00
-        let tanHalfFovY = 1 / proj11
+        let safeProj00 = abs(proj00) > .ulpOfOne ? proj00 : (proj00 < 0 ? -Float.ulpOfOne : Float.ulpOfOne)
+        let safeProj11 = abs(proj11) > .ulpOfOne ? proj11 : (proj11 < 0 ? -Float.ulpOfOne : Float.ulpOfOne)
+        let screenW = max(viewport.screenSize.x, 1)
+        let screenH = max(viewport.screenSize.y, 1)
+        let focalX = Float(screenW) * proj00 / 2
+        let focalY = Float(screenH) * proj11 / 2
+        let tanHalfFovX = 1 / safeProj00
+        let tanHalfFovY = 1 / safeProj11
 
         return Uniforms(
             projectionMatrix: viewport.projectionMatrix,
             viewMatrix: viewport.viewMatrix,
-            screenSize: SIMD2(x: UInt32(viewport.screenSize.x), y: UInt32(viewport.screenSize.y)),
+            screenSize: SIMD2(x: UInt32(screenW), y: UInt32(screenH)),
             focalX: focalX,
             focalY: focalY,
             tanHalfFovX: tanHalfFovX,
@@ -3132,60 +3180,50 @@ public class SplatRenderer: @unchecked Sendable {
         // Copy cull data to buffer
         cullDataBuffer.contents().copyMemory(from: &cullData, byteCount: MemoryLayout<FrustumCullData>.stride)
         
-        // === Step 1: Reset visible count on GPU ===
-        guard let resetEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            Self.log.error("Failed to create compute encoder for reset visible count")
-            return
-        }
-        resetEncoder.label = "Reset Visible Count"
-        resetEncoder.setComputePipelineState(resetPipeline)
-        resetEncoder.setBuffer(countBuffer, offset: 0, index: 0)
-        resetEncoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-        resetEncoder.endEncoding()
-        
-        // === Step 2: Frustum cull splats ===
-        guard let cullEncoder = commandBuffer.makeComputeCommandEncoder() else {
+        // Single serial compute encoder across reset -> cull -> indirect args avoids 2 encoder flushes
+        guard let computeEncoder = commandBuffer.makeComputeCommandEncoder() else {
             Self.log.error("Failed to create compute encoder for frustum culling")
             return
         }
-        cullEncoder.label = "Frustum Culling"
-        cullEncoder.setComputePipelineState(cullPipeline)
-        cullEncoder.setBuffer(activeSplatBufferForRendering.buffer, offset: 0, index: 0)
-        cullEncoder.setBuffer(indicesBuffer, offset: 0, index: 1)
-        cullEncoder.setBuffer(countBuffer, offset: 0, index: 2)
-        cullEncoder.setBuffer(cullDataBuffer, offset: 0, index: 3)
+        computeEncoder.label = "Frustum Culling"
+        defer { computeEncoder.endEncoding() }
+
+        // === Step 1: Reset visible count on GPU ===
+        computeEncoder.setComputePipelineState(resetPipeline)
+        computeEncoder.setBuffer(countBuffer, offset: 0, index: 0)
+        computeEncoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+        // === Step 2: Frustum cull splats ===
+        computeEncoder.setComputePipelineState(cullPipeline)
+        computeEncoder.setBuffer(activeSplatBufferForRendering.buffer, offset: 0, index: 0)
+        computeEncoder.setBuffer(indicesBuffer, offset: 0, index: 1)
+        computeEncoder.setBuffer(countBuffer, offset: 0, index: 2)
+        computeEncoder.setBuffer(cullDataBuffer, offset: 0, index: 3)
         var count = UInt32(splatCount)
         if let editStateBuffer {
-            cullEncoder.setBuffer(editStateBuffer, offset: 0, index: 4)
-            cullEncoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 5)
+            computeEncoder.setBuffer(editStateBuffer, offset: 0, index: 4)
+            computeEncoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 5)
         } else {
-            cullEncoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 4)
+            computeEncoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 4)
         }
-        
+
         let threadsPerThreadgroup = MTLSize(width: 256, height: 1, depth: 1)
         let threadgroups = MTLSize(width: (splatCount + 255) / 256, height: 1, depth: 1)
-        cullEncoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerThreadgroup)
-        cullEncoder.endEncoding()
-        
+        computeEncoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerThreadgroup)
+
         // === Step 3: Generate indirect draw arguments ===
-        guard let argsEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            Self.log.error("Failed to create compute encoder for indirect draw args")
-            return
-        }
-        argsEncoder.label = "Generate Indirect Draw Args"
-        argsEncoder.setComputePipelineState(generateArgsPipeline)
-        argsEncoder.setBuffer(argsBuffer, offset: 0, index: 0)
-        argsEncoder.setBuffer(countBuffer, offset: 0, index: 1)
-        
+        computeEncoder.setComputePipelineState(generateArgsPipeline)
+        computeEncoder.setBuffer(argsBuffer, offset: 0, index: 0)
+        computeEncoder.setBuffer(countBuffer, offset: 0, index: 1)
+
         var indicesPerSplat: UInt32 = 6  // 2 triangles per splat
         var maxIndexed = UInt32(Constants.maxIndexedSplatCount)
-        argsEncoder.setBytes(&indicesPerSplat, length: MemoryLayout<UInt32>.stride, index: 2)
-        argsEncoder.setBytes(&maxIndexed, length: MemoryLayout<UInt32>.stride, index: 3)
-        
-        argsEncoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
-        argsEncoder.endEncoding()
+        computeEncoder.setBytes(&indicesPerSplat, length: MemoryLayout<UInt32>.stride, index: 2)
+        computeEncoder.setBytes(&maxIndexed, length: MemoryLayout<UInt32>.stride, index: 3)
+
+        computeEncoder.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
     }
     
     /// Read back frustum culling results after command buffer completes
@@ -3522,10 +3560,11 @@ public class SplatRenderer: @unchecked Sendable {
         renderPassDescriptor.colorAttachments[0].storeAction = colorStoreAction
         renderPassDescriptor.colorAttachments[0].clearColor = clearColor
         if let depthTexture {
+            let reverseZ = viewports.first.map { Self.isReverseZProjection($0.projectionMatrix) } ?? false
             renderPassDescriptor.depthAttachment.texture = depthTexture
             renderPassDescriptor.depthAttachment.loadAction = .clear
             renderPassDescriptor.depthAttachment.storeAction = depthStoreAction
-            renderPassDescriptor.depthAttachment.clearDepth = 0.0
+            renderPassDescriptor.depthAttachment.clearDepth = reverseZ ? 0.0 : 1.0
         }
         renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
         renderPassDescriptor.renderTargetArrayLength = renderTargetArrayLength
@@ -3650,8 +3689,10 @@ public class SplatRenderer: @unchecked Sendable {
             return
         }
         
-        // GPU Frustum Culling: encode compute pass before rendering
+        // GPU Frustum Culling: encode compute pass before rendering (single-viewport only;
+        // multi-viewport/stereo cannot cull against only viewport[0] without clipping eye 2)
         if frustumCullingEnabled,
+           viewports.count == 1,
            shouldUpdateFrustumCullingForCurrentCamera(),
            let firstViewport = viewports.first {
             lastFrustumCullCameraPosition = sortCameraPosition
@@ -3692,11 +3733,11 @@ public class SplatRenderer: @unchecked Sendable {
         // Note: Mesh shader path doesn't support frustum culling with dithered mode yet
         // (would need indirect dispatch with visible count)
         // =========================================================================
-        let useCulledDitheredPath = useDitheredTransparency && frustumCullingEnabled
-        // The mesh path binds no edit-state/transform buffers, so selection tint,
-        // preview transforms and the outline pass require the vertex path. So does a colour grade,
-        // which only the vertex path applies.
-        if meshShaderEnabled && canUseMeshShadersSafely && !useCulledDitheredPath && !shouldBindEditingResources
+        let useCulledDitheredPath = useDitheredTransparency && frustumCullingEnabled && viewports.count == 1
+        // The mesh path binds no edit-state/transform buffers, uses single-viewport uniforms[0],
+        // and only supports perspective projection, so stereo/orthographic/editing/colorGrade use vertex path.
+        let meshViewportCompatible = viewports.count == 1 && !(viewports.first?.isOrthographic ?? false)
+        if meshShaderEnabled && canUseMeshShadersSafely && meshViewportCompatible && !useCulledDitheredPath && !shouldBindEditingResources
             && colorGrade == nil,
            let meshPipeline = meshShaderPipelineState,
            let meshDepth = meshShaderDepthState,
@@ -3753,8 +3794,8 @@ public class SplatRenderer: @unchecked Sendable {
             renderEncoder.popDebugGroup()
             renderEncoder.endEncoding()
             
-            // Draw debug AABB if enabled (same as other paths)
-            if debugOptions.contains(.showAABB), let bounds = calculateBounds() {
+            // Draw debug AABB if enabled (non-blocking getBounds avoids stalling render thread)
+            if debugOptions.contains(.showAABB), let bounds = getBounds() {
                 drawDebugAABB(bounds: bounds, viewports: viewports, colorTexture: colorTexture,
                              depthTexture: depthTexture, rasterizationRateMap: rasterizationRateMap,
                              renderTargetArrayLength: renderTargetArrayLength, commandBuffer: commandBuffer)
@@ -3840,8 +3881,10 @@ public class SplatRenderer: @unchecked Sendable {
             renderEncoder.setRenderPipelineState(ditheredPipelineState)
             // Only set depth stencil state if we have a depth texture
             // Dithered mode benefits from depth testing for occlusion, but works without it
-            if depthTexture != nil, let ditheredDepthState {
-                renderEncoder.setDepthStencilState(ditheredDepthState)
+            let reverseZ = viewports.first.map { Self.isReverseZProjection($0.projectionMatrix) } ?? false
+            let activeDitheredDepthState = reverseZ ? ditheredReverseZDepthState : ditheredDepthState
+            if depthTexture != nil, let activeDitheredDepthState {
+                renderEncoder.setDepthStencilState(activeDitheredDepthState)
             }
         } else {
             guard let singleStagePipelineState = bindEditingResources ? singleStageEditingPipelineState : singleStagePipelineState
@@ -3898,10 +3941,10 @@ public class SplatRenderer: @unchecked Sendable {
         if !multiStage,
            shouldDrawSelectionOutline,
            let selectionOutlinePipelineState,
-           let selectionOutlineDepthState {
+           let activeSelectionOutlineDepthState = selectionOutlineDepthState(for: viewports) {
             renderEncoder.pushDebugGroup("Draw Selection Outline")
             renderEncoder.setRenderPipelineState(selectionOutlinePipelineState)
-            renderEncoder.setDepthStencilState(selectionOutlineDepthState)
+            renderEncoder.setDepthStencilState(activeSelectionOutlineDepthState)
             renderEncoder.drawIndexedPrimitives(type: .triangle,
                                                 indexCount: indexCount,
                                                 indexType: .uint32,
@@ -3930,8 +3973,8 @@ public class SplatRenderer: @unchecked Sendable {
             renderEncoder.popDebugGroup()
         }
 
-        // Draw debug AABB wireframe if enabled
-        if debugOptions.contains(.showAABB), let bounds = calculateBounds() {
+        // Draw debug AABB wireframe if enabled (non-blocking getBounds avoids stalling render thread)
+        if debugOptions.contains(.showAABB), let bounds = getBounds() {
             do {
                 try buildDebugAABBPipelineStateIfNeeded()
 
@@ -3940,8 +3983,9 @@ public class SplatRenderer: @unchecked Sendable {
                     setupAABBBuffers(min: bounds.min, max: bounds.max)
                 }
 
+                let reverseZ = viewports.first.map { Self.isReverseZProjection($0.projectionMatrix) } ?? false
                 guard let pipeline = debugAABBPipelineState,
-                      let depthState = debugAABBDepthState,
+                      let depthState = reverseZ ? debugAABBReverseZDepthState : debugAABBDepthState,
                       let vertexBuffer = aabbVertexBuffer,
                       let indexBuffer = aabbIndexBuffer else {
                     Self.log.warning("Debug AABB pipeline not initialized")
@@ -4020,8 +4064,9 @@ public class SplatRenderer: @unchecked Sendable {
                 setupAABBBuffers(min: bounds.min, max: bounds.max)
             }
             
+            let reverseZ = viewports.first.map { Self.isReverseZProjection($0.projectionMatrix) } ?? false
             guard let pipeline = debugAABBPipelineState,
-                  let depthState = debugAABBDepthState,
+                  let depthState = reverseZ ? debugAABBReverseZDepthState : debugAABBDepthState,
                   let vertexBuffer = aabbVertexBuffer,
                   let indexBuffer = aabbIndexBuffer else {
                 return
@@ -4036,12 +4081,26 @@ public class SplatRenderer: @unchecked Sendable {
                 renderPassDescriptor.depthAttachment.loadAction = .load
                 renderPassDescriptor.depthAttachment.storeAction = .store
             }
+            renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
+            renderPassDescriptor.renderTargetArrayLength = renderTargetArrayLength
             
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
                 Self.log.warning("Failed to create render encoder for debug AABB")
                 return
             }
             encoder.label = "Debug AABB Encoder"
+            let clampedViewportCount = min(viewports.count, maxViewCount)
+            let activeViewports = Array(viewports.prefix(clampedViewportCount))
+            encoder.setViewports(activeViewports.map(\.viewport))
+            if clampedViewportCount > 1 {
+                if viewMappingsTemp.count != clampedViewportCount {
+                    viewMappingsTemp = (0..<clampedViewportCount).map {
+                        MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: UInt32($0),
+                                                          renderTargetArrayIndexOffset: UInt32($0))
+                    }
+                }
+                encoder.setVertexAmplificationCount(clampedViewportCount, viewMappings: &viewMappingsTemp)
+            }
             
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
@@ -4249,6 +4308,12 @@ public class SplatRenderer: @unchecked Sendable {
                                 }
                                 return
                             }
+                            guard buffer.status == .completed else {
+                                Self.log.error("Metal 4 radix sort command buffer failed: \(String(describing: buffer.error))")
+                                self.releaseSortOutputBufferOnFailure(indexOutputBuffer, releaseOnFailure: releaseIndexOutputBufferOnFailure)
+                                self.finishSort()
+                                return
+                            }
                             self.finishSort(
                                 indexOutputBuffer: indexOutputBuffer,
                                 sortStartTime: sortStartTime,
@@ -4328,6 +4393,12 @@ public class SplatRenderer: @unchecked Sendable {
                             }
                             return
                         }
+                        guard buffer.status == .completed else {
+                            Self.log.error("Counting sort command buffer failed: \(String(describing: buffer.error))")
+                            self.releaseSortOutputBufferOnFailure(indexOutputBuffer, releaseOnFailure: releaseIndexOutputBufferOnFailure)
+                            self.finishSort()
+                            return
+                        }
                         self.finishSort(
                             indexOutputBuffer: indexOutputBuffer,
                             sortStartTime: sortStartTime,
@@ -4376,9 +4447,13 @@ public class SplatRenderer: @unchecked Sendable {
                         return
                     }
 
-                    // Standard distance computation
+                    // Standard distance computation (select NoEdit kernel when editStateBuffer is nil to avoid unbound buffer slot)
+                    let editStateBuffer = self.visibilityFilteringEditStateBuffer
+                    let selectedDistancePipeline = (editStateBuffer == nil)
+                        ? (computeDistancesNoEditPipelineState ?? computeDistancesPipelineState)
+                        : computeDistancesPipelineState
                     guard let computeEncoder = commandBuffer.makeComputeCommandEncoder(),
-                          let computePipelineState = computeDistancesPipelineState else {
+                          let computePipelineState = selectedDistancePipeline else {
                         Self.log.error("Failed to create compute encoder.")
                         sortDistanceBufferPool.release(distanceBuffer)
                         self.releaseSortOutputBufferOnFailure(indexOutputBuffer, releaseOnFailure: releaseIndexOutputBufferOnFailure)
@@ -4395,13 +4470,23 @@ public class SplatRenderer: @unchecked Sendable {
                     computeEncoder.setComputePipelineState(computePipelineState)
                     computeEncoder.setBuffer(activeSplatBufferForRendering.buffer, offset: 0, index: 0)
                     computeEncoder.setBuffer(distanceBuffer.buffer, offset: 0, index: 1)
-                    if let editStateBuffer = self.visibilityFilteringEditStateBuffer {
+                    if let editStateBuffer {
                         computeEncoder.setBuffer(editStateBuffer, offset: 0, index: 2)
+                        computeEncoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
+                        computeEncoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 4)
+                        computeEncoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 5)
+                        computeEncoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 6)
+                    } else if computeDistancesNoEditPipelineState != nil {
+                        computeEncoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 2)
+                        computeEncoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
+                        computeEncoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 4)
+                        computeEncoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 5)
+                    } else {
+                        computeEncoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
+                        computeEncoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 4)
+                        computeEncoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 5)
+                        computeEncoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 6)
                     }
-                    computeEncoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
-                    computeEncoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 4)
-                    computeEncoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 5)
-                    computeEncoder.setBytes(&count, length: MemoryLayout<UInt32>.size, index: 6)
 
                     let threadsPerThreadgroup = MTLSize(width: 256, height: 1, depth: 1)
                     let threadgroups = MTLSize(width: (splatCount + 255) / 256, height: 1, depth: 1)
@@ -4414,8 +4499,19 @@ public class SplatRenderer: @unchecked Sendable {
                     let sortQueue = self.computeCommandBufferManager?.queue ?? commandBufferManager.queue
 
                     // Use completion handler to chain distance computation -> argsort -> finish
-                    commandBuffer.addCompletedHandler { [weak self] distanceCommandBuffer in
+                    commandBuffer.addCompletedHandler { [weak self, sortDistanceBufferPool, sortIndexBufferPool] distanceCommandBuffer in
                         guard let self = self else {
+                            sortDistanceBufferPool.release(distanceBuffer)
+                            if releaseIndexOutputBufferOnFailure {
+                                sortIndexBufferPool.release(indexOutputBuffer)
+                            }
+                            return
+                        }
+                        guard distanceCommandBuffer.status == .completed else {
+                            Self.log.error("Distance computation command buffer failed: \(String(describing: distanceCommandBuffer.error))")
+                            self.sortDistanceBufferPool.release(distanceBuffer)
+                            self.releaseSortOutputBufferOnFailure(indexOutputBuffer, releaseOnFailure: releaseIndexOutputBufferOnFailure)
+                            self.finishSort()
                             return
                         }
                         let distanceGPUTime = Self.gpuDuration(for: distanceCommandBuffer)
@@ -4466,7 +4562,9 @@ public class SplatRenderer: @unchecked Sendable {
                 }
             }
         } else {
-            Task(priority: .high) {
+            let editStateBufferSnapshot = visibilityFilteringEditStateBuffer
+            Task(priority: .high) { [weak self] in
+                guard let self else { return }
                 let performanceContext = SortPerformanceContext(
                     path: .cpu,
                     splatCount: splatCount,
@@ -4476,9 +4574,13 @@ public class SplatRenderer: @unchecked Sendable {
                     sortByDistance: effectiveSortByDistance
                 )
                 var actualCount = 0
+                let hiddenMask: UInt8 = (1 << 1) | (1 << 3)
+                let editStatesPtr = editStateBufferSnapshot.map {
+                    $0.contents().assumingMemoryBound(to: UInt8.self)
+                }
+                let editStateCapacity = editStateBufferSnapshot?.length ?? 0
 
                 // Copy positions under lock to ensure pointer validity during sort
-                // This avoids holding the lock during the slow sort operation
                 activeSplatBufferForRendering.withLockedValues { values, count in
                     actualCount = count
                     if orderAndDepthTempSort.count != actualCount {
@@ -4491,14 +4593,24 @@ public class SplatRenderer: @unchecked Sendable {
                     if effectiveSortByDistance {
                         for i in 0..<actualCount {
                             orderAndDepthTempSort[i].index = UInt32(i)
-                            let splatPos = values[i].position.simd
-                            orderAndDepthTempSort[i].depth = (splatPos - cameraWorldPosition).lengthSquared
+                            if let editStatesPtr, i < editStateCapacity, (editStatesPtr[i] & hiddenMask) != 0 {
+                                orderAndDepthTempSort[i].depth = -.infinity
+                            } else {
+                                let splatPos = values[i].position.simd
+                                let d = (splatPos - cameraWorldPosition).lengthSquared
+                                orderAndDepthTempSort[i].depth = d.isNaN ? -.infinity : d
+                            }
                         }
                     } else {
                         for i in 0..<actualCount {
                             orderAndDepthTempSort[i].index = UInt32(i)
-                            let splatPos = values[i].position.simd
-                            orderAndDepthTempSort[i].depth = dot(splatPos - cameraWorldPosition, cameraWorldForward)
+                            if let editStatesPtr, i < editStateCapacity, (editStatesPtr[i] & hiddenMask) != 0 {
+                                orderAndDepthTempSort[i].depth = -.infinity
+                            } else {
+                                let splatPos = values[i].position.simd
+                                let d = dot(splatPos - cameraWorldPosition, cameraWorldForward)
+                                orderAndDepthTempSort[i].depth = d.isNaN ? -.infinity : d
+                            }
                         }
                     }
                 }

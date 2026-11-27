@@ -142,7 +142,9 @@ internal class Metal4Sorter {
             tgBucketCountsBuffer?.label = "Metal4Sorter TG Bucket Counts"
             tgBucketOffsetsBuffer = device.makeBuffer(length: tgBufferSize, options: .storageModePrivate)
             tgBucketOffsetsBuffer?.label = "Metal4Sorter TG Bucket Offsets"
-            allocatedThreadgroups = numThreadgroups
+            if tgBucketCountsBuffer != nil && tgBucketOffsetsBuffer != nil {
+                allocatedThreadgroups = numThreadgroups
+            }
         }
 
         guard keysBufferA != nil, keysBufferB != nil, histogramBuffer != nil,
@@ -179,63 +181,50 @@ internal class Metal4Sorter {
         guard let keysA = keysBufferA,
               let keysB = keysBufferB,
               let histogram = histogramBuffer,
+              let tgCounts = tgBucketCountsBuffer,
               let tgOffsets = tgBucketOffsetsBuffer else {
             throw SplatRendererError.failedToCreateBuffer(length: 0)
         }
 
+        // Single serial compute encoder across all 26 dispatches avoids 25 encoder transitions & flushes
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw SplatRendererError.failedToCreateComputeEncoder
+        }
+        encoder.label = "Metal4Sorter RadixSort"
+        defer { encoder.endEncoding() }
+
         // Step 1: Build sorting keys from splat positions
-        // Keys are transformed to sortable uints with descending order
-        try encodeBuildKeys(
+        encodeBuildKeys(
             splats: splats,
             keys: keysA,
             cameraPosition: cameraPosition,
             cameraForward: cameraForward,
             sortByDistance: sortByDistance,
             count: count,
-            commandBuffer: commandBuffer
+            encoder: encoder
         )
 
         // Step 2: Multi-pass stable radix sort (LSD - least significant digit first)
-        // Ping-pong between keysA and keysB
         var inputKeys = keysA
         var outputKeys = keysB
 
         for pass in 0..<Self.radixPasses {
-            let byteIndex = UInt32(pass)  // 0, 1, 2, 3 for each byte
+            let byteIndex = UInt32(pass)
 
-            // 2a. Reset histogram
-            try encodeResetHistogram(
-                histogram: histogram,
-                commandBuffer: commandBuffer
-            )
-
-            // 2b. Build histogram for this byte
-            try encodeHistogram(
-                keys: inputKeys,
-                histogram: histogram,
-                byteIndex: byteIndex,
-                count: count,
-                commandBuffer: commandBuffer
-            )
-
-            // 2c. Convert histogram to prefix sum (cumulative offsets)
-            try encodePrefixSum(
-                histogram: histogram,
-                commandBuffer: commandBuffer
-            )
-
-            // 2d. Scatter elements to sorted positions (two-phase stable scatter)
-            try encodeScatter(
+            encodeResetHistogram(histogram: histogram, encoder: encoder)
+            encodeHistogram(keys: inputKeys, histogram: histogram, byteIndex: byteIndex, count: count, encoder: encoder)
+            encodePrefixSum(histogram: histogram, encoder: encoder)
+            encodeScatter(
                 inputKeys: inputKeys,
                 outputKeys: outputKeys,
                 histogram: histogram,
+                tgCounts: tgCounts,
                 tgOffsets: tgOffsets,
                 byteIndex: byteIndex,
                 count: count,
-                commandBuffer: commandBuffer
+                encoder: encoder
             )
 
-            // Swap buffers for next pass
             swap(&inputKeys, &outputKeys)
         }
 
@@ -243,11 +232,11 @@ internal class Metal4Sorter {
         let finalKeys = keysA
 
         // Step 3: Extract sorted indices
-        try encodeExtractIndices(
+        encodeExtractIndices(
             sortedKeys: finalKeys,
             outputIndices: outputIndices,
             count: count,
-            commandBuffer: commandBuffer
+            encoder: encoder
         )
     }
 
@@ -260,13 +249,8 @@ internal class Metal4Sorter {
         cameraForward: SIMD3<Float>,
         sortByDistance: Bool,
         count: Int,
-        commandBuffer: MTLCommandBuffer
-    ) throws {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        encoder.label = "Build Sorting Keys"
-
+        encoder: MTLComputeCommandEncoder
+    ) {
         encoder.setComputePipelineState(buildKeysPipeline)
 
         var camPos = cameraPosition
@@ -285,25 +269,17 @@ internal class Metal4Sorter {
         let threadgroupsPerGrid = MTLSize(width: (count + threadsPerThreadgroup.width - 1) / threadsPerThreadgroup.width, height: 1, depth: 1)
 
         encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
-        encoder.endEncoding()
     }
 
     private func encodeResetHistogram(
         histogram: MTLBuffer,
-        commandBuffer: MTLCommandBuffer
-    ) throws {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        encoder.label = "Reset Histogram"
-
+        encoder: MTLComputeCommandEncoder
+    ) {
         encoder.setComputePipelineState(resetHistogramPipeline)
         encoder.setBuffer(histogram, offset: 0, index: 0)
 
-        // 256 threads to reset 256 buckets
         encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
     }
 
     private func encodeHistogram(
@@ -311,13 +287,8 @@ internal class Metal4Sorter {
         histogram: MTLBuffer,
         byteIndex: UInt32,
         count: Int,
-        commandBuffer: MTLCommandBuffer
-    ) throws {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        encoder.label = "Histogram Pass (byte \(byteIndex))"
-
+        encoder: MTLComputeCommandEncoder
+    ) {
         encoder.setComputePipelineState(histogramPipeline)
 
         var splatCount = UInt32(count)
@@ -332,51 +303,32 @@ internal class Metal4Sorter {
         let threadgroupsPerGrid = MTLSize(width: (count + threadsPerThreadgroup.width - 1) / threadsPerThreadgroup.width, height: 1, depth: 1)
 
         encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
-        encoder.endEncoding()
     }
 
     private func encodePrefixSum(
         histogram: MTLBuffer,
-        commandBuffer: MTLCommandBuffer
-    ) throws {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        encoder.label = "Prefix Sum"
-
+        encoder: MTLComputeCommandEncoder
+    ) {
         encoder.setComputePipelineState(prefixSumPipeline)
         encoder.setBuffer(histogram, offset: 0, index: 0)
 
-        // Allocate threadgroup memory for Blelloch scan (256 uints)
         let threadgroupMemorySize = 256 * MemoryLayout<UInt32>.stride
         encoder.setThreadgroupMemoryLength(threadgroupMemorySize, index: 0)
 
-        // Single threadgroup with 256 threads
         encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
     }
 
-    /// Three-phase stable scatter for LSD radix sort correctness.
-    /// Phase 1: Count elements per bucket per threadgroup (no atomic claiming)
-    /// Phase 2: Compute deterministic block offsets via prefix sum across threadgroups
-    /// Phase 3: Write elements in stable order using pre-computed offsets
-    ///
-    /// This guarantees threadgroup ordering: TG0's elements come before TG1's, etc.
-    /// which is essential for LSD radix sort stability across passes.
     private func encodeScatter(
         inputKeys: MTLBuffer,
         outputKeys: MTLBuffer,
         histogram: MTLBuffer,
+        tgCounts: MTLBuffer,
         tgOffsets: MTLBuffer,
         byteIndex: UInt32,
         count: Int,
-        commandBuffer: MTLCommandBuffer
-    ) throws {
-        guard let tgCounts = tgBucketCountsBuffer else {
-            throw SplatRendererError.failedToCreateBuffer(length: 0)
-        }
-
+        encoder: MTLComputeCommandEncoder
+    ) {
         var splatCount = UInt32(count)
         var byte = byteIndex
 
@@ -384,78 +336,44 @@ internal class Metal4Sorter {
         let numThreadgroups = (count + Self.scatterThreadgroupSize - 1) / Self.scatterThreadgroupSize
         let threadgroupsPerGrid = MTLSize(width: numThreadgroups, height: 1, depth: 1)
         var numTGs = UInt32(numThreadgroups)
-
-        // Threadgroup memory size for local histogram (256 uints)
         let localHistogramSize = Self.bucketsPerPass * MemoryLayout<UInt32>.stride
 
         // Phase 1: Count elements per bucket per threadgroup
-        // Stores counts to tgCounts[threadgroup_id * 256 + bucket]
-        guard let countEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        countEncoder.label = "Scatter Count (byte \(byteIndex))"
+        encoder.setComputePipelineState(scatterCountPipeline)
+        encoder.setBuffer(inputKeys, offset: 0, index: 0)
+        encoder.setBuffer(tgCounts, offset: 0, index: 1)
+        encoder.setBytes(&splatCount, length: MemoryLayout<UInt32>.stride, index: 2)
+        encoder.setBytes(&byte, length: MemoryLayout<UInt32>.stride, index: 3)
+        encoder.setThreadgroupMemoryLength(localHistogramSize, index: 0)
+        encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
 
-        countEncoder.setComputePipelineState(scatterCountPipeline)
-        countEncoder.setBuffer(inputKeys, offset: 0, index: 0)
-        countEncoder.setBuffer(tgCounts, offset: 0, index: 1)   // Per-threadgroup bucket counts
-        countEncoder.setBytes(&splatCount, length: MemoryLayout<UInt32>.stride, index: 2)
-        countEncoder.setBytes(&byte, length: MemoryLayout<UInt32>.stride, index: 3)
-        countEncoder.setThreadgroupMemoryLength(localHistogramSize, index: 0)
-
-        countEncoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
-        countEncoder.endEncoding()
-
-        // Phase 2: Compute deterministic block offsets via prefix sum across threadgroups
-        // For each bucket, iterates through TGs in order to compute starting positions
-        guard let offsetsEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        offsetsEncoder.label = "Scatter Offsets (byte \(byteIndex))"
-
-        offsetsEncoder.setComputePipelineState(scatterOffsetsPipeline)
-        offsetsEncoder.setBuffer(histogram, offset: 0, index: 0)   // Global bucket offsets (prefix sum result)
-        offsetsEncoder.setBuffer(tgCounts, offset: 0, index: 1)    // Per-threadgroup bucket counts
-        offsetsEncoder.setBuffer(tgOffsets, offset: 0, index: 2)   // Output: per-threadgroup bucket offsets
-        offsetsEncoder.setBytes(&numTGs, length: MemoryLayout<UInt32>.stride, index: 3)
-
-        // Single threadgroup with 256 threads (one per bucket)
-        offsetsEncoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        offsetsEncoder.endEncoding()
+        // Phase 2: Compute deterministic block offsets across threadgroups
+        encoder.setComputePipelineState(scatterOffsetsPipeline)
+        encoder.setBuffer(histogram, offset: 0, index: 0)
+        encoder.setBuffer(tgCounts, offset: 0, index: 1)
+        encoder.setBuffer(tgOffsets, offset: 0, index: 2)
+        encoder.setBytes(&numTGs, length: MemoryLayout<UInt32>.stride, index: 3)
+        encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
         // Phase 3: Write elements in stable order using pre-computed offsets
-        // Each thread computes its local rank within its threadgroup's bucket
-        guard let writeEncoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        writeEncoder.label = "Scatter Write (byte \(byteIndex))"
-
-        writeEncoder.setComputePipelineState(scatterWritePipeline)
-        writeEncoder.setBuffer(inputKeys, offset: 0, index: 0)
-        writeEncoder.setBuffer(outputKeys, offset: 0, index: 1)
-        writeEncoder.setBuffer(tgOffsets, offset: 0, index: 2)     // Pre-computed deterministic offsets
-        writeEncoder.setBytes(&splatCount, length: MemoryLayout<UInt32>.stride, index: 3)
-        writeEncoder.setBytes(&byte, length: MemoryLayout<UInt32>.stride, index: 4)
-
-        // Threadgroup memory for local counts and prefix sums (2 * 256 uints)
-        writeEncoder.setThreadgroupMemoryLength(localHistogramSize, index: 0)  // local_counts
-        writeEncoder.setThreadgroupMemoryLength(localHistogramSize, index: 1)  // local_prefix
-
-        writeEncoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
-        writeEncoder.endEncoding()
+        encoder.setComputePipelineState(scatterWritePipeline)
+        encoder.setBuffer(inputKeys, offset: 0, index: 0)
+        encoder.setBuffer(outputKeys, offset: 0, index: 1)
+        encoder.setBuffer(tgOffsets, offset: 0, index: 2)
+        encoder.setBytes(&splatCount, length: MemoryLayout<UInt32>.stride, index: 3)
+        encoder.setBytes(&byte, length: MemoryLayout<UInt32>.stride, index: 4)
+        encoder.setThreadgroupMemoryLength(localHistogramSize, index: 0)
+        encoder.setThreadgroupMemoryLength(localHistogramSize, index: 1)
+        encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
     }
 
     private func encodeExtractIndices(
         sortedKeys: MTLBuffer,
         outputIndices: MTLBuffer,
         count: Int,
-        commandBuffer: MTLCommandBuffer
-    ) throws {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            throw SplatRendererError.failedToCreateComputeEncoder
-        }
-        encoder.label = "Extract Sorted Indices"
-
+        encoder: MTLComputeCommandEncoder
+    ) {
         encoder.setComputePipelineState(extractIndicesPipeline)
 
         var splatCount = UInt32(count)
@@ -468,6 +386,5 @@ internal class Metal4Sorter {
         let threadgroupsPerGrid = MTLSize(width: (count + threadsPerThreadgroup.width - 1) / threadsPerThreadgroup.width, height: 1, depth: 1)
 
         encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
-        encoder.endEncoding()
     }
 }

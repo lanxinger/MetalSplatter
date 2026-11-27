@@ -47,8 +47,35 @@ class VisionSceneRenderer {
     let commandQueue: MTLCommandQueue
     private let commandBufferManager: CommandBufferManager
 
-    var model: ModelIdentifier?
-    var modelRenderer: (any ModelRenderer)?
+    private var _model: ModelIdentifier?
+    private var _modelRenderer: (any ModelRenderer)?
+    private let stateLock = NSLock()
+
+    var model: ModelIdentifier? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _model
+        }
+        set {
+            stateLock.lock()
+            _model = newValue
+            stateLock.unlock()
+        }
+    }
+
+    var modelRenderer: (any ModelRenderer)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _modelRenderer
+        }
+        set {
+            stateLock.lock()
+            _modelRenderer = newValue
+            stateLock.unlock()
+        }
+    }
 
     // Metal 4 Bindless Support
     var useMetal4Bindless: Bool = true // Default to enabled
@@ -64,6 +91,7 @@ class VisionSceneRenderer {
     // Render loop control
     private var renderThread: Thread?
     private var shouldStopRenderLoop = false
+    private var startLoopGeneration: UInt64 = 0
     private let renderLoopLock = NSLock()
 
     init(_ layerRenderer: LayerRenderer) throws {
@@ -84,6 +112,7 @@ class VisionSceneRenderer {
         self.model = model
 
         modelRenderer = nil
+        do {
         switch model {
         case .gaussianSplat(let url):
             // Get cached model data
@@ -152,9 +181,19 @@ class VisionSceneRenderer {
         case .none:
             break
         }
+        } catch {
+            self.model = nil
+            throw error
+        }
     }
 
     func startRenderLoop() {
+        renderLoopLock.lock()
+        shouldStopRenderLoop = false
+        startLoopGeneration &+= 1
+        let generation = startLoopGeneration
+        renderLoopLock.unlock()
+
         Task {
             do {
                 try await arSession.run([worldTracking])
@@ -164,14 +203,19 @@ class VisionSceneRenderer {
                 return
             }
 
+            renderLoopLock.lock()
+            let cancelled = shouldStopRenderLoop || startLoopGeneration != generation
+            if cancelled {
+                renderLoopLock.unlock()
+                arSession.stop()
+                return
+            }
+
             let thread = Thread { [weak self] in
                 self?.renderLoop()
             }
             thread.name = "Render Thread"
-
-            renderLoopLock.lock()
             self.renderThread = thread
-            self.shouldStopRenderLoop = false
             renderLoopLock.unlock()
 
             thread.start()
@@ -182,7 +226,10 @@ class VisionSceneRenderer {
     func stopRenderLoop() {
         renderLoopLock.lock()
         shouldStopRenderLoop = true
+        startLoopGeneration &+= 1
         renderLoopLock.unlock()
+
+        arSession.stop()
 
         // The render thread will exit on its next iteration
         // We don't block waiting for it since it may be waiting on layerRenderer.waitUntilRunning()

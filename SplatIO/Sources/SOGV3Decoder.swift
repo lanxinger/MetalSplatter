@@ -60,33 +60,116 @@ enum SOGV3Decoder {
             guard labels?.width == lo.width, labels?.height == lo.height else { throw Failure.invalidTextureData }
         }
         var points: [SplatScenePoint] = []; points.reserveCapacity(m.count)
-        for i in 0..<m.count {
-            let o = i * 4
-            var position = SIMD3<Float>(), scale = SIMD3<Float>(), dcValue = SIMD3<Float>()
-            for k in 0..<3 {
-                let q = Float(Int(lo.pixels[o+k]) | Int(hi.pixels[o+k]) << 8) / 65_535
-                let v = m.means.mins[k] + (m.means.maxs[k] - m.means.mins[k]) * q
-                position[k] = copysign(expm1(abs(v)), v)
-                scale[k] = m.scales.codebook[Int(scales.pixels[o+k])] ?? -.greatestFiniteMagnitude
-                dcValue[k] = m.sh0.codebook[Int(dc.pixels[o+k])] ?? 0
-                guard position[k].isFinite, scale[k].isFinite, dcValue[k].isFinite else { throw Failure.invalidTextureData }
-            }
-            var coefficients = [dcValue]
-            if let sh = m.shN, let palette, let labels, terms > 0 {
-                let label = Int(labels.pixels[o]) | Int(labels.pixels[o+1]) << 8 | Int(labels.pixels[o+2]) << 16
-                for j in 0..<terms {
-                    var coefficient = SIMD3<Float>()
-                    if label < sh.count {
-                        for k in 0..<3 { coefficient[k] = sh.codebook[Int(palette.pixels[(label * terms + j) * 4 + k])] ?? 0 }
+        let mins = SIMD3<Float>(m.means.mins[0], m.means.mins[1], m.means.mins[2])
+        let spans = SIMD3<Float>(m.means.maxs[0] - m.means.mins[0], m.means.maxs[1] - m.means.mins[1], m.means.maxs[2] - m.means.mins[2])
+        let scaleBook = m.scales.codebook.map { $0 ?? -.greatestFiniteMagnitude }
+        let dcBook = m.sh0.codebook.map { $0 ?? 0 }
+        let shBook = m.shN?.codebook.map { $0 ?? 0 }
+        let shCount = m.shN?.count ?? 0
+        let inv65535: Float = 1.0 / 65_535.0
+
+        try lo.pixels.withUnsafeBytes { loBuf in
+            try hi.pixels.withUnsafeBytes { hiBuf in
+                try scales.pixels.withUnsafeBytes { scBuf in
+                    try dc.pixels.withUnsafeBytes { dcBuf in
+                        let loPtr = loBuf.bindMemory(to: UInt8.self).baseAddress!
+                        let hiPtr = hiBuf.bindMemory(to: UInt8.self).baseAddress!
+                        let scPtr = scBuf.bindMemory(to: UInt8.self).baseAddress!
+                        let dcPtr = dcBuf.bindMemory(to: UInt8.self).baseAddress!
+
+                        let decodeLoop: (UnsafePointer<UInt8>?, UnsafePointer<UInt8>?, UnsafePointer<UInt8>?) throws -> Void = { quatsPtr, palPtr, lblPtr in
+                            for i in 0..<m.count {
+                                let o = i * 4
+                                let qx = Float(Int(loPtr[o])     | (Int(hiPtr[o])     << 8)) * inv65535
+                                let qy = Float(Int(loPtr[o + 1]) | (Int(hiPtr[o + 1]) << 8)) * inv65535
+                                let qz = Float(Int(loPtr[o + 2]) | (Int(hiPtr[o + 2]) << 8)) * inv65535
+                                let vx = mins.x + spans.x * qx
+                                let vy = mins.y + spans.y * qy
+                                let vz = mins.z + spans.z * qz
+                                let position = SIMD3<Float>(
+                                    copysign(expm1(abs(vx)), vx),
+                                    copysign(expm1(abs(vy)), vy),
+                                    copysign(expm1(abs(vz)), vz)
+                                )
+                                let scale = SIMD3<Float>(
+                                    scaleBook[Int(scPtr[o])],
+                                    scaleBook[Int(scPtr[o + 1])],
+                                    scaleBook[Int(scPtr[o + 2])]
+                                )
+                                let dcValue = SIMD3<Float>(
+                                    dcBook[Int(dcPtr[o])],
+                                    dcBook[Int(dcPtr[o + 1])],
+                                    dcBook[Int(dcPtr[o + 2])]
+                                )
+                                guard position.x.isFinite, position.y.isFinite, position.z.isFinite,
+                                      scale.x.isFinite, scale.y.isFinite, scale.z.isFinite,
+                                      dcValue.x.isFinite, dcValue.y.isFinite, dcValue.z.isFinite else {
+                                    throw Failure.invalidTextureData
+                                }
+
+                                var coefficients: [SIMD3<Float>] = []
+                                coefficients.reserveCapacity(1 + terms)
+                                coefficients.append(dcValue)
+                                if let shBook, let palPtr, let lblPtr, terms > 0 {
+                                    let label = Int(lblPtr[o]) | (Int(lblPtr[o + 1]) << 8) | (Int(lblPtr[o + 2]) << 16)
+                                    if label < shCount {
+                                        let base = label * terms * 4
+                                        for j in 0..<terms {
+                                            let p = base + j * 4
+                                            let coeff = SIMD3<Float>(
+                                                shBook[Int(palPtr[p])],
+                                                shBook[Int(palPtr[p + 1])],
+                                                shBook[Int(palPtr[p + 2])]
+                                            )
+                                            guard coeff.x.isFinite, coeff.y.isFinite, coeff.z.isFinite else {
+                                                throw Failure.invalidTextureData
+                                            }
+                                            coefficients.append(coeff)
+                                        }
+                                    } else {
+                                        for _ in 0..<terms {
+                                            coefficients.append(.zero)
+                                        }
+                                    }
+                                }
+
+                                let ra = quatsPtr?[o] ?? loPtr[o + 3]
+                                let rb = quatsPtr?[o + 1] ?? hiPtr[o + 3]
+                                let rc = quatsPtr?[o + 2] ?? scPtr[o + 3]
+                                points.append(SplatScenePoint(
+                                    position: position,
+                                    color: .sphericalHarmonic(coefficients),
+                                    opacity: .linearFloat(opacity(dcPtr[o + 3])),
+                                    scale: .exponent(scale),
+                                    rotation: rotation(ra, rb, rc)
+                                ))
+                            }
+                        }
+
+                        let withQuats: ((UnsafePointer<UInt8>?) throws -> Void) throws -> Void = { body in
+                            if let quats {
+                                try quats.pixels.withUnsafeBytes { qBuf in
+                                    try body(qBuf.bindMemory(to: UInt8.self).baseAddress)
+                                }
+                            } else {
+                                try body(nil)
+                            }
+                        }
+
+                        try withQuats { qPtr in
+                            if let palette, let labels {
+                                try palette.pixels.withUnsafeBytes { pBuf in
+                                    try labels.pixels.withUnsafeBytes { lBuf in
+                                        try decodeLoop(qPtr, pBuf.bindMemory(to: UInt8.self).baseAddress, lBuf.bindMemory(to: UInt8.self).baseAddress)
+                                    }
+                                }
+                            } else {
+                                try decodeLoop(qPtr, nil, nil)
+                            }
+                        }
                     }
-                    guard coefficient.x.isFinite, coefficient.y.isFinite, coefficient.z.isFinite else { throw Failure.invalidTextureData }
-                    coefficients.append(coefficient)
                 }
             }
-            points.append(SplatScenePoint(position: position, color: .sphericalHarmonic(coefficients),
-                opacity: .linearFloat(opacity(dc.pixels[o+3])), scale: .exponent(scale),
-                rotation: rotation(quats?.pixels[o] ?? lo.pixels[o+3],
-                    quats?.pixels[o+1] ?? hi.pixels[o+3], quats?.pixels[o+2] ?? scales.pixels[o+3])))
         }
         return points
     }

@@ -367,9 +367,13 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
                                          accessorReader: accessorReader)
 
         var results: [SplatScenePoint] = []
+        let shCoeffCount = (sh0Values != nil ? 1 : 0) + sh1Values.count + sh2Values.count + sh3Values.count
         results.reserveCapacity(count)
         for i in 0..<count {
             var coeffs: [SIMD3<Float>] = []
+            if shCoeffCount > 0 {
+                coeffs.reserveCapacity(shCoeffCount)
+            }
             if let sh0Values {
                 coeffs.append(sh0Values[i])
             }
@@ -396,7 +400,11 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
                 : .linearFloat(simd_max(scales[i], .zero))
 
             let rotationVector = rotations[i]
-            let rotation = simd_quatf(ix: rotationVector.x, iy: rotationVector.y, iz: rotationVector.z, r: rotationVector.w).normalized
+            let rawQuat = simd_quatf(ix: rotationVector.x, iy: rotationVector.y, iz: rotationVector.z, r: rotationVector.w)
+            let rotLenSq = simd_length_squared(rawQuat.vector)
+            let rotation = (rotLenSq > 1e-12 && rotLenSq.isFinite)
+                ? rawQuat.normalized
+                : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
 
             results.append(SplatScenePoint(position: positions[i],
                                            color: color,
@@ -486,18 +494,18 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
         let version = readUInt32(data, offset: 4)
         guard version == 2 else { throw Error.unsupportedGLBVersion(version) }
         let totalLength = Int(readUInt32(data, offset: 8))
-        if totalLength > data.count { throw Error.invalidGLBHeader }
+        if totalLength < 12 || totalLength > data.count { throw Error.invalidGLBHeader }
 
         var offset = 12
         var jsonChunk: Data?
         var binChunk: Data?
 
-        while offset + 8 <= data.count {
+        while offset + 8 <= totalLength {
             let chunkLength = Int(readUInt32(data, offset: offset))
             let chunkType = readUInt32(data, offset: offset + 4)
             let chunkStart = offset + 8
-            let chunkEnd = chunkStart + chunkLength
-            if chunkEnd > data.count { throw Error.invalidGLBHeader }
+            let (chunkEnd, overflow) = chunkStart.addingReportingOverflow(chunkLength)
+            if overflow || chunkEnd > totalLength { throw Error.invalidGLBHeader }
             let chunkData = data.subdata(in: chunkStart..<chunkEnd)
 
             if chunkType == 0x4e4f534a { // JSON
@@ -524,7 +532,8 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
                     guard let data = decodeDataURI(uri) else { throw Error.missingBuffers }
                     results.append(data)
                 } else {
-                    let bufferURL = baseURL.appendingPathComponent(uri)
+                    let decodedURI = uri.removingPercentEncoding ?? uri
+                    let bufferURL = baseURL.appendingPathComponent(decodedURI)
                     results.append(try Data(contentsOf: bufferURL))
                 }
             } else {
@@ -672,39 +681,26 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
             return buffer.subdata(in: start..<(start + bufferView.byteLength))
         }
 
-        func readVec3(_ index: Int) throws -> [SIMD3<Float>] {
-            let values = try readAccessor(index: index, expectedComponents: 3)
-            return values.map { SIMD3<Float>($0[0], $0[1], $0[2]) }
+        private struct ValidatedAccessor {
+            let buffer: Data
+            let baseOffset: Int
+            let stride: Int
+            let count: Int
+            let componentType: Int
+            let componentSize: Int
+            let componentCount: Int
+            let normalized: Bool
         }
 
-        func readVec4(_ index: Int) throws -> [SIMD4<Float>] {
-            let values = try readAccessor(index: index, expectedComponents: 4)
-            return values.map { SIMD4<Float>($0[0], $0[1], $0[2], $0[3]) }
-        }
-
-        func readScalar(_ index: Int) throws -> [Float] {
-            let values = try readAccessor(index: index, expectedComponents: 1)
-            return values.map { $0[0] }
-        }
-
-        func readColor(_ index: Int) throws -> [SIMD4<Float>] {
-            let accessor = try getAccessor(index)
-            let componentCount = components(for: accessor.type)
-            guard componentCount == 3 || componentCount == 4 else { throw Error.unsupportedAccessorType(accessor.type) }
-            let values = try readAccessor(index: index, expectedComponents: componentCount)
-            if componentCount == 3 {
-                return values.map { SIMD4<Float>($0[0], $0[1], $0[2], 1) }
-            }
-            return values.map { SIMD4<Float>($0[0], $0[1], $0[2], $0[3]) }
-        }
-
-        private func readAccessor(index: Int, expectedComponents: Int) throws -> [[Float]] {
+        private func validateAccessor(index: Int, expectedComponents: Int?) throws -> ValidatedAccessor {
             let accessor = try getAccessor(index)
             if accessor.sparse != nil { throw Error.sparseAccessorsNotSupported }
 
             let componentCount = components(for: accessor.type)
             guard componentCount > 0 else { throw Error.unsupportedAccessorType(accessor.type) }
-            guard componentCount == expectedComponents else { throw Error.unsupportedAccessorType(accessor.type) }
+            if let expectedComponents, componentCount != expectedComponents {
+                throw Error.unsupportedAccessorType(accessor.type)
+            }
 
             guard let bufferViewIndex = accessor.bufferView else { throw Error.missingBufferView(index) }
             guard bufferViewIndex >= 0 && bufferViewIndex < bufferViews.count else { throw Error.missingBufferView(bufferViewIndex) }
@@ -717,7 +713,7 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
             guard componentSize > 0 else { throw Error.unsupportedComponentType(accessor.componentType) }
             guard accessor.count >= 0 else { throw Error.bufferOutOfBounds }
             let elementSize = componentSize * componentCount
-            let stride = bufferView.byteStride ?? (componentSize * componentCount)
+            let stride = bufferView.byteStride ?? elementSize
             if stride < elementSize { throw Error.bufferOutOfBounds }
 
             let viewOffset = bufferView.byteOffset ?? 0
@@ -744,21 +740,120 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
             }
             if requiredSize > viewEnd { throw Error.bufferOutOfBounds }
 
-            var result: [[Float]] = []
-            result.reserveCapacity(accessor.count)
+            return ValidatedAccessor(
+                buffer: buffer,
+                baseOffset: baseOffset,
+                stride: stride,
+                count: accessor.count,
+                componentType: accessor.componentType,
+                componentSize: componentSize,
+                componentCount: componentCount,
+                normalized: accessor.normalized ?? false
+            )
+        }
 
-            for i in 0..<accessor.count {
-                var entry: [Float] = []
-                entry.reserveCapacity(componentCount)
-                let elementOffset = baseOffset + i * stride
-                for c in 0..<componentCount {
-                    let offset = elementOffset + c * componentSize
-                    let value = try readComponentAsFloat(buffer: buffer, offset: offset, componentType: accessor.componentType, normalized: accessor.normalized ?? false)
-                    entry.append(value)
+        func readVec3(_ index: Int) throws -> [SIMD3<Float>] {
+            let info = try validateAccessor(index: index, expectedComponents: 3)
+            var result: [SIMD3<Float>] = []
+            result.reserveCapacity(info.count)
+            try info.buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let compSize = info.componentSize
+                if info.componentType == Self.floatComponentType {
+                    for i in 0..<info.count {
+                        let off = info.baseOffset + i * info.stride
+                        let x = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off, as: UInt32.self)))
+                        let y = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off + 4, as: UInt32.self)))
+                        let z = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off + 8, as: UInt32.self)))
+                        result.append(SIMD3<Float>(x, y, z))
+                    }
+                } else {
+                    for i in 0..<info.count {
+                        let off = info.baseOffset + i * info.stride
+                        let x = try readComponentAsFloat(base: base, offset: off, componentType: info.componentType, normalized: info.normalized)
+                        let y = try readComponentAsFloat(base: base, offset: off + compSize, componentType: info.componentType, normalized: info.normalized)
+                        let z = try readComponentAsFloat(base: base, offset: off + compSize * 2, componentType: info.componentType, normalized: info.normalized)
+                        result.append(SIMD3<Float>(x, y, z))
+                    }
                 }
-                result.append(entry)
             }
+            return result
+        }
 
+        func readVec4(_ index: Int) throws -> [SIMD4<Float>] {
+            let info = try validateAccessor(index: index, expectedComponents: 4)
+            var result: [SIMD4<Float>] = []
+            result.reserveCapacity(info.count)
+            try info.buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let compSize = info.componentSize
+                if info.componentType == Self.floatComponentType {
+                    for i in 0..<info.count {
+                        let off = info.baseOffset + i * info.stride
+                        let x = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off, as: UInt32.self)))
+                        let y = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off + 4, as: UInt32.self)))
+                        let z = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off + 8, as: UInt32.self)))
+                        let w = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off + 12, as: UInt32.self)))
+                        result.append(SIMD4<Float>(x, y, z, w))
+                    }
+                } else {
+                    for i in 0..<info.count {
+                        let off = info.baseOffset + i * info.stride
+                        let x = try readComponentAsFloat(base: base, offset: off, componentType: info.componentType, normalized: info.normalized)
+                        let y = try readComponentAsFloat(base: base, offset: off + compSize, componentType: info.componentType, normalized: info.normalized)
+                        let z = try readComponentAsFloat(base: base, offset: off + compSize * 2, componentType: info.componentType, normalized: info.normalized)
+                        let w = try readComponentAsFloat(base: base, offset: off + compSize * 3, componentType: info.componentType, normalized: info.normalized)
+                        result.append(SIMD4<Float>(x, y, z, w))
+                    }
+                }
+            }
+            return result
+        }
+
+        func readScalar(_ index: Int) throws -> [Float] {
+            let info = try validateAccessor(index: index, expectedComponents: 1)
+            var result: [Float] = []
+            result.reserveCapacity(info.count)
+            try info.buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                if info.componentType == Self.floatComponentType {
+                    for i in 0..<info.count {
+                        let off = info.baseOffset + i * info.stride
+                        let v = Float(bitPattern: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: off, as: UInt32.self)))
+                        result.append(v)
+                    }
+                } else {
+                    for i in 0..<info.count {
+                        let off = info.baseOffset + i * info.stride
+                        result.append(try readComponentAsFloat(base: base, offset: off, componentType: info.componentType, normalized: info.normalized))
+                    }
+                }
+            }
+            return result
+        }
+
+        func readColor(_ index: Int) throws -> [SIMD4<Float>] {
+            let info = try validateAccessor(index: index, expectedComponents: nil)
+            guard info.componentCount == 3 || info.componentCount == 4 else {
+                let accessor = try getAccessor(index)
+                throw Error.unsupportedAccessorType(accessor.type)
+            }
+            var result: [SIMD4<Float>] = []
+            result.reserveCapacity(info.count)
+            try info.buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let compSize = info.componentSize
+                for i in 0..<info.count {
+                    let off = info.baseOffset + i * info.stride
+                    let x = try readComponentAsFloat(base: base, offset: off, componentType: info.componentType, normalized: info.normalized)
+                    let y = try readComponentAsFloat(base: base, offset: off + compSize, componentType: info.componentType, normalized: info.normalized)
+                    let z = try readComponentAsFloat(base: base, offset: off + compSize * 2, componentType: info.componentType, normalized: info.normalized)
+                    let w: Float = info.componentCount == 4
+                        ? try readComponentAsFloat(base: base, offset: off + compSize * 3, componentType: info.componentType, normalized: info.normalized)
+                        : 1
+                    result.append(SIMD4<Float>(x, y, z, w))
+                }
+            }
             return result
         }
 
@@ -786,66 +881,36 @@ public final class GltfGaussianSplatSceneReader: SplatSceneReader {
             }
         }
 
-        private func readComponentAsFloat(buffer: Data, offset: Int, componentType: Int, normalized: Bool) throws -> Float {
+        @inline(__always)
+        private func readComponentAsFloat(base: UnsafeRawPointer, offset: Int, componentType: Int, normalized: Bool) throws -> Float {
             switch componentType {
             case 5120:
-                guard offset + 1 <= buffer.count else { throw Error.bufferOutOfBounds }
-                let value = Int8(bitPattern: buffer[offset])
-                if normalized { return normalizeSigned(Float(value), maxValue: 127) }
-                return Float(value)
+                let value = base.load(fromByteOffset: offset, as: Int8.self)
+                return normalized ? normalizeSigned(Float(value), maxValue: 127) : Float(value)
             case 5121:
-                guard offset + 1 <= buffer.count else { throw Error.bufferOutOfBounds }
-                let value = buffer[offset]
-                if normalized { return Float(value) / 255.0 }
-                return Float(value)
+                let value = base.load(fromByteOffset: offset, as: UInt8.self)
+                return normalized ? Float(value) / 255.0 : Float(value)
             case 5122:
-                let value = try readInt16(buffer, offset: offset)
-                if normalized { return normalizeSigned(Float(value), maxValue: 32767) }
-                return Float(value)
+                let value = Int16(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: Int16.self))
+                return normalized ? normalizeSigned(Float(value), maxValue: 32767) : Float(value)
             case 5123:
-                let value = try readUInt16(buffer, offset: offset)
-                if normalized { return Float(value) / 65535.0 }
-                return Float(value)
+                let value = UInt16(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+                return normalized ? Float(value) / 65535.0 : Float(value)
             case 5125:
-                let value = try readUInt32(buffer, offset: offset)
-                if normalized { return Float(value) / 4294967295.0 }
-                return Float(value)
+                let value = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                return normalized ? Float(value) / 4294967295.0 : Float(value)
             case 5126:
-                return try readFloat32(buffer, offset: offset)
+                let bits = UInt32(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                return Float(bitPattern: bits)
             default:
                 throw Error.unsupportedComponentType(componentType)
             }
         }
 
+        @inline(__always)
         private func normalizeSigned(_ value: Float, maxValue: Float) -> Float {
             let scaled = value / maxValue
             return Swift.max(-1, Swift.min(1, scaled))
-        }
-
-        private func readUInt16(_ buffer: Data, offset: Int) throws -> UInt16 {
-            guard offset + 2 <= buffer.count else { throw Error.bufferOutOfBounds }
-            let start = buffer.startIndex + offset
-            return UInt16(buffer[start])
-                | (UInt16(buffer[start + 1]) << 8)
-        }
-
-        private func readInt16(_ buffer: Data, offset: Int) throws -> Int16 {
-            let value = try readUInt16(buffer, offset: offset)
-            return Int16(bitPattern: value)
-        }
-
-        private func readUInt32(_ buffer: Data, offset: Int) throws -> UInt32 {
-            guard offset + 4 <= buffer.count else { throw Error.bufferOutOfBounds }
-            let start = buffer.startIndex + offset
-            return UInt32(buffer[start])
-                | (UInt32(buffer[start + 1]) << 8)
-                | (UInt32(buffer[start + 2]) << 16)
-                | (UInt32(buffer[start + 3]) << 24)
-        }
-
-        private func readFloat32(_ buffer: Data, offset: Int) throws -> Float {
-            let bits = try readUInt32(buffer, offset: offset)
-            return Float(bitPattern: bits)
         }
     }
 }

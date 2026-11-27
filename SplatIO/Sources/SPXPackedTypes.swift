@@ -187,7 +187,7 @@ struct SPXDataBlock {
     }
     
     var actualDataLength: Int {
-        return isCompressed ? Int(-blockLength) : Int(blockLength)
+        return Int(blockLength.magnitude)
     }
     
     init() {}
@@ -291,6 +291,9 @@ struct SPXBasicGaussian {
         }
         
         let qlen = sqrt(r0*r0 + r1*r1 + r2*r2 + r3*r3)
+        guard qlen > 1e-12 && qlen.isFinite else {
+            return simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        }
         
         return simd_quatf(
             ix: Float(r1 / qlen),

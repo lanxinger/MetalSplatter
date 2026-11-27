@@ -140,11 +140,10 @@ public enum SplatCompression {
     public static func packPosition(_ position: SIMD3<Float>, min: SIMD3<Float>, max: SIMD3<Float>) -> UInt32 {
         let range = max - min
         let normalized = (position - min) / simd_max(range, SIMD3<Float>(repeating: 0.0001))
-        let clamped = simd_clamp(normalized, .zero, .one)
 
-        let x = UInt32(clamped.x * 2047.0) & 0x7FF  // 11 bits
-        let y = UInt32(clamped.y * 1023.0) & 0x3FF  // 10 bits
-        let z = UInt32(clamped.z * 2047.0) & 0x7FF  // 11 bits
+        let x: UInt32 = (normalized.x * 2047.0).quantized(clampedTo: 0...2047, rounding: .towardZero)  // 11 bits
+        let y: UInt32 = (normalized.y * 1023.0).quantized(clampedTo: 0...1023, rounding: .towardZero)  // 10 bits
+        let z: UInt32 = (normalized.z * 2047.0).quantized(clampedTo: 0...2047, rounding: .towardZero)  // 11 bits
 
         return (x << 21) | (y << 11) | z
     }
@@ -162,7 +161,9 @@ public enum SplatCompression {
     /// Pack a quaternion rotation into 2-bit selector + 3×10-bit components
     /// Uses smallest-three encoding: drops the largest component (recoverable from unit quaternion)
     public static func packRotation(_ q: simd_quatf) -> UInt32 {
-        let qv = q.vector
+        let lenSq = simd_length_squared(q.vector)
+        let normalizedQuat = (lenSq > 1e-12 && lenSq.isFinite) ? q.normalized : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        let qv = normalizedQuat.vector
         let absQ = simd_abs(qv)
 
         // Find largest component
@@ -172,20 +173,22 @@ public enum SplatCompression {
         if absQ.z > largestVal { largestIdx = 2; largestVal = absQ.z }
         if absQ.w > largestVal { largestIdx = 3 }
 
-        // Get the three smaller components (normalized to [-1, 1] range of valid quaternion components)
-        // Map to [0, 1] then quantize to 10 bits
-        var components: [Float] = []
+        // Get the three smaller components (normalized to [-1/sqrt(2), 1/sqrt(2)] then mapped to [0, 1])
+        let invSqrt2 = Float(0.5).squareRoot()
         let sign: Float = qv[largestIdx] < 0 ? -1 : 1
+        var c0: Float = 0, c1: Float = 0, c2: Float = 0
+        var slot = 0
         for i in 0..<4 where i != largestIdx {
-            // Normalize to [-0.707, 0.707] range (max value for non-largest components)
-            // then map to [0, 1]
-            let normalized = (qv[i] * sign / 0.707 + 1.0) * 0.5
-            components.append(normalized)
+            let normalized = (qv[i] * sign / invSqrt2 + 1.0) * 0.5
+            if slot == 0 { c0 = normalized }
+            else if slot == 1 { c1 = normalized }
+            else { c2 = normalized }
+            slot += 1
         }
 
-        let a = UInt32(simd_clamp(components[0], 0, 1) * 1023.0) & 0x3FF
-        let b = UInt32(simd_clamp(components[1], 0, 1) * 1023.0) & 0x3FF
-        let c = UInt32(simd_clamp(components[2], 0, 1) * 1023.0) & 0x3FF
+        let a: UInt32 = (c0 * 1023.0).quantized(clampedTo: 0...1023, rounding: .towardZero)
+        let b: UInt32 = (c1 * 1023.0).quantized(clampedTo: 0...1023, rounding: .towardZero)
+        let c: UInt32 = (c2 * 1023.0).quantized(clampedTo: 0...1023, rounding: .towardZero)
 
         return (UInt32(largestIdx) << 30) | (a << 20) | (b << 10) | c
     }
@@ -197,15 +200,14 @@ public enum SplatCompression {
         let b = Float((packed >> 10) & 0x3FF) / 1023.0
         let c = Float(packed & 0x3FF) / 1023.0
 
-        // Map back from [0, 1] to [-0.707, 0.707]
-        let components = [
-            (a * 2.0 - 1.0) * 0.707,
-            (b * 2.0 - 1.0) * 0.707,
-            (c * 2.0 - 1.0) * 0.707
-        ]
+        // Map back from [0, 1] to [-1/sqrt(2), 1/sqrt(2)]
+        let invSqrt2 = Float(0.5).squareRoot()
+        let c0 = (a * 2.0 - 1.0) * invSqrt2
+        let c1 = (b * 2.0 - 1.0) * invSqrt2
+        let c2 = (c * 2.0 - 1.0) * invSqrt2
 
         // Reconstruct largest component
-        let sumSq = components[0] * components[0] + components[1] * components[1] + components[2] * components[2]
+        let sumSq = c0 * c0 + c1 * c1 + c2 * c2
         let largest = sqrt(max(1.0 - sumSq, 0.0))
 
         // Build quaternion
@@ -215,12 +217,14 @@ public enum SplatCompression {
             if i == largestIdx {
                 q[i] = largest
             } else {
-                q[i] = components[j]
+                q[i] = (j == 0) ? c0 : ((j == 1) ? c1 : c2)
                 j += 1
             }
         }
 
-        return simd_quatf(vector: q)
+        let quat = simd_quatf(vector: q)
+        let lenSq = simd_length_squared(quat.vector)
+        return (lenSq > 1e-12 && lenSq.isFinite) ? quat.normalized : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     }
 
     /// Element-wise log for SIMD3<Float>

@@ -12,7 +12,7 @@
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void computeSplatDistances(uint index [[thread_position_in_grid]],
-                                  constant Splat* splatArray [[buffer(0)]],
+                                  const device Splat* splatArray [[buffer(0)]],
                                   device float* distances [[buffer(1)]],
                                   const device uchar *editStates [[buffer(2)]],
                                   constant float3& cameraPosition [[buffer(3)]],
@@ -35,6 +35,25 @@ kernel void computeSplatDistances(uint index [[thread_position_in_grid]],
 
     // Branchless selection between distance modes
     // Both values are cheap to compute; select avoids divergence
+    float distanceSquared = dot(delta, delta);
+    float depth = dot(delta, cameraForward);
+
+    distances[index] = sortByDistance ? distanceSquared : depth;
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+kernel void computeSplatDistancesNoEdit(uint index [[thread_position_in_grid]],
+                                        const device Splat* splatArray [[buffer(0)]],
+                                        device float* distances [[buffer(1)]],
+                                        constant float3& cameraPosition [[buffer(2)]],
+                                        constant float3& cameraForward [[buffer(3)]],
+                                        constant bool& sortByDistance [[buffer(4)]],
+                                        constant uint& splatCount [[buffer(5)]]) {
+    if (index >= splatCount) return;
+
+    float3 splatPos = float3(splatArray[index].position);
+    float3 delta = splatPos - cameraPosition;
+
     float distanceSquared = dot(delta, delta);
     float depth = dot(delta, cameraForward);
 
@@ -130,14 +149,16 @@ inline void atomicMaxFloat(device atomic_uint* addr, float val) {
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void computeBoundsParallel(uint index [[thread_position_in_grid]],
-                                  uint tid [[thread_index_in_threadgroup]],
                                   uint simd_lane_id [[thread_index_in_simdgroup]],
                                   uint simd_group_id [[simdgroup_index_in_threadgroup]],
-                                  constant Splat* splatArray [[buffer(0)]],
+                                  uint num_simd_groups [[simdgroups_per_threadgroup]],
+                                  const device Splat* splatArray [[buffer(0)]],
                                   constant uint& splatCount [[buffer(1)]],
                                   device atomic_uint* boundsMin [[buffer(2)]],  // float3 as 3 atomic_uint (for CAS)
                                   device atomic_uint* boundsMax [[buffer(3)]]) {
-    
+    threadgroup float3 tgMin[16];
+    threadgroup float3 tgMax[16];
+
     // Initialize per-thread min/max with extreme values
     float3 threadMin = float3(INFINITY);
     float3 threadMax = float3(-INFINITY);
@@ -149,8 +170,7 @@ kernel void computeBoundsParallel(uint index [[thread_position_in_grid]],
         threadMax = pos;
     }
     
-    // SIMD-group reduction: 32 threads → 1 value
-    // This is the key optimization - uses hardware SIMD lanes for parallel reduction
+    // Phase 1: SIMD-group reduction
     float3 simdMin = float3(
         simd_min(threadMin.x),
         simd_min(threadMin.y),
@@ -161,26 +181,40 @@ kernel void computeBoundsParallel(uint index [[thread_position_in_grid]],
         simd_max(threadMax.y),
         simd_max(threadMax.z)
     );
-    
-    // Only the first lane in each SIMD-group does the atomic update
-    // This reduces atomic contention by 32x compared to per-thread atomics
-    if (simd_lane_id == 0) {
-        // Atomic min for bounds minimum (using CAS)
-        atomicMinFloat(&boundsMin[0], simdMin.x);
-        atomicMinFloat(&boundsMin[1], simdMin.y);
-        atomicMinFloat(&boundsMin[2], simdMin.z);
-        
-        // Atomic max for bounds maximum (using CAS)
-        atomicMaxFloat(&boundsMax[0], simdMax.x);
-        atomicMaxFloat(&boundsMax[1], simdMax.y);
-        atomicMaxFloat(&boundsMax[2], simdMax.z);
+
+    if (simd_lane_id == 0 && simd_group_id < 16) {
+        tgMin[simd_group_id] = simdMin;
+        tgMax[simd_group_id] = simdMax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: Threadgroup reduction (1 global atomic set per threadgroup instead of per SIMD group)
+    if (simd_group_id == 0) {
+        uint activeGroups = min(num_simd_groups, 16u);
+        float3 groupMin = (simd_lane_id < activeGroups) ? tgMin[simd_lane_id] : float3(INFINITY);
+        float3 groupMax = (simd_lane_id < activeGroups) ? tgMax[simd_lane_id] : float3(-INFINITY);
+
+        groupMin = float3(simd_min(groupMin.x), simd_min(groupMin.y), simd_min(groupMin.z));
+        groupMax = float3(simd_max(groupMax.x), simd_max(groupMax.y), simd_max(groupMax.z));
+
+        if (simd_lane_id == 0) {
+            atomicMinFloat(&boundsMin[0], groupMin.x);
+            atomicMinFloat(&boundsMin[1], groupMin.y);
+            atomicMinFloat(&boundsMin[2], groupMin.z);
+
+            atomicMaxFloat(&boundsMax[0], groupMax.x);
+            atomicMaxFloat(&boundsMax[1], groupMax.y);
+            atomicMaxFloat(&boundsMax[2], groupMax.z);
+        }
     }
 }
 
 // Kernel to reset bounds atomics before computation
 [[kernel]]
 kernel void resetBoundsAtomics(device atomic_uint* boundsMin [[buffer(0)]],
-                               device atomic_uint* boundsMax [[buffer(1)]]) {
+                               device atomic_uint* boundsMax [[buffer(1)]],
+                               uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
     // Reset min to +infinity, max to -infinity
     // Store as uint bit pattern for CAS-based atomic operations
     uint posInf = as_type<uint>(INFINITY);

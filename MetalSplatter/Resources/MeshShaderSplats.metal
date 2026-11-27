@@ -44,20 +44,36 @@ struct MeshletPayload {
 struct MeshVertexOutput {
     float4 position [[position]];
     half2 relativePosition;
-    half4 color;
-    half lodBand;
-    uint debugFlags;
+    half4 color [[flat]];
+    half lodBand [[flat]];
+    uint debugFlags [[flat]];
     uint splatID [[flat]];  // For temporal noise in Bayer dithering
-
-    // 2DGS ray-splat intersection data (flat-interpolated, same for all 4 quad vertices)
-    float3 viewCenter [[flat]];
-    float3 viewNormal [[flat]];
-    float3 viewTangentU [[flat]];
-    float3 viewTangentV [[flat]];
 };
 
 // Mesh type alias
 using SplatMeshType = metal::mesh<MeshVertexOutput, void, MAX_VERTICES, MAX_PRIMITIVES, metal::topology::triangle>;
+
+inline void emitDegenerateMeshQuad(SplatMeshType outputMesh, uint threadIndex) {
+    uint vertexBase = threadIndex * VERTICES_PER_SPLAT;
+    uint triangleBase = threadIndex * TRIANGLES_PER_SPLAT;
+    MeshVertexOutput deg;
+    deg.position = float4(1.0f, 1.0f, 0.0f, 1.0f);
+    deg.relativePosition = half2(0);
+    deg.color = half4(0);
+    deg.lodBand = half(0);
+    deg.debugFlags = 0u;
+    deg.splatID = 0u;
+    outputMesh.set_vertex(vertexBase + 0, deg);
+    outputMesh.set_vertex(vertexBase + 1, deg);
+    outputMesh.set_vertex(vertexBase + 2, deg);
+    outputMesh.set_vertex(vertexBase + 3, deg);
+    outputMesh.set_index(triangleBase * 3 + 0, vertexBase + 0);
+    outputMesh.set_index(triangleBase * 3 + 1, vertexBase + 0);
+    outputMesh.set_index(triangleBase * 3 + 2, vertexBase + 0);
+    outputMesh.set_index(triangleBase * 3 + 3, vertexBase + 0);
+    outputMesh.set_index(triangleBase * 3 + 4, vertexBase + 0);
+    outputMesh.set_index(triangleBase * 3 + 5, vertexBase + 0);
+}
 
 // =============================================================================
 // MARK: - Helper Functions
@@ -115,26 +131,25 @@ inline void meshDecomposeCovariance(float3 cov2D, thread float2 &v1, thread floa
     float a = cov2D.x;
     float b = cov2D.y;
     float d = cov2D.z;
-    float det = a * d - b * b;
-    float trace = a + d;
+    float mean = 0.5f * (a + d);
+    float halfDiff = 0.5f * (a - d);
+    float dist = fast::sqrt(halfDiff * halfDiff + b * b);
 
-    float mean = 0.5f * trace;
-    float dist = max(0.1f, sqrt(mean * mean - det));
-
-    float lambda1 = mean + dist;
-    float lambda2 = mean - dist;
+    float lambda1 = max(0.0f, mean + dist);
+    float lambda2 = max(0.0f, mean - dist);
 
     float2 eigenvector1;
     if (b == 0.0f) {
-        eigenvector1 = (a > d) ? float2(1, 0) : float2(0, 1);
+        eigenvector1 = (a >= d) ? float2(1.0f, 0.0f) : float2(0.0f, 1.0f);
     } else {
         float2 unnormalized = float2(b, d - lambda2);
-        eigenvector1 = normalize(unnormalized);
+        float lenSq = dot(unnormalized, unnormalized);
+        eigenvector1 = (lenSq > 1e-24f) ? (unnormalized * fast::rsqrt(lenSq)) : float2(1.0f, 0.0f);
     }
 
     float2 eigenvector2 = float2(eigenvector1.y, -eigenvector1.x);
-    v1 = eigenvector1 * sqrt(lambda1);
-    v2 = eigenvector2 * sqrt(lambda2);
+    v1 = eigenvector1 * fast::sqrt(lambda1);
+    v2 = eigenvector2 * fast::sqrt(lambda2);
 }
 
 // =============================================================================
@@ -155,9 +170,9 @@ void splatObjectShader(
     uint simdLaneId [[thread_index_in_simdgroup]],
     uint simdGroupId [[simdgroup_index_in_threadgroup]],
     uint meshletIndex [[threadgroup_position_in_grid]],
-    constant Splat* splatArray [[buffer(BufferIndexSplat)]],
+    const device Splat* splatArray [[buffer(BufferIndexSplat)]],
     constant UniformsArray& uniformsArray [[buffer(BufferIndexUniforms)]],
-    constant int32_t* sortedIndices [[buffer(BufferIndexSortedIndices)]],
+    const device int32_t* sortedIndices [[buffer(BufferIndexSortedIndices)]],
     object_data MeshletPayload& payload [[payload]],
     mesh_grid_properties meshGridProps
 ) {
@@ -281,9 +296,9 @@ void splatObjectShader(
 void splatMeshShader(
     SplatMeshType outputMesh,
     const object_data MeshletPayload& payload [[payload]],
-    constant Splat* splatArray [[buffer(BufferIndexSplat)]],
+    const device Splat* splatArray [[buffer(BufferIndexSplat)]],
     constant UniformsArray& uniformsArray [[buffer(BufferIndexUniforms)]],
-    constant int32_t* sortedIndices [[buffer(BufferIndexSortedIndices)]],
+    const device int32_t* sortedIndices [[buffer(BufferIndexSortedIndices)]],
     uint threadIndex [[thread_index_in_threadgroup]]
 ) {
     Uniforms uniforms = uniformsArray.uniforms[0];
@@ -300,10 +315,12 @@ void splatMeshShader(
     uint localIndex = payload.visibleLocalIndices[threadIndex];
     uint globalSortedIndex = payload.meshletStartIndex + localIndex;
     if (globalSortedIndex >= uniforms.splatCount) {
+        emitDegenerateMeshQuad(outputMesh, threadIndex);
         return;
     }
     uint actualSplatIndex = uint(sortedIndices[globalSortedIndex]);
     if (actualSplatIndex >= uniforms.totalSplatCount) {
+        emitDegenerateMeshQuad(outputMesh, threadIndex);
         return;
     }
 
@@ -321,13 +338,10 @@ void splatMeshShader(
 
     float4 projectedCenter = uniforms.projectionMatrix * float4(viewPos, 1.0f);
 
-    // Pre-compute scale factor ONCE (saves 3 divisions per splat)
-    // scaleFactor = (2 * kBoundsRadius) / screenSize
-    half2 scaleFactor = (2.0h * kBoundsRadius) / half2(uniforms.screenSize);
-
-    // Pre-scale axes by the scale factor to avoid per-vertex division
-    half2 scaledAxis1 = half2(axis1) * scaleFactor;
-    half2 scaledAxis2 = half2(axis2) * scaleFactor;
+    // Pre-compute scale factor ONCE in float2 to avoid half overflow & screen-size quantization
+    float2 scaleFactor = (2.0f * float(kBoundsRadius)) / float2(uniforms.screenSize);
+    float2 scaledAxis1 = axis1 * scaleFactor;
+    float2 scaledAxis2 = axis2 * scaleFactor;
 
     half4 splatColor = unpackSplat(splat);
     splatColor.rgb = colorForBlending(splatColor.rgb);
@@ -335,149 +349,83 @@ void splatMeshShader(
     uint debugFlags = uniforms.debugFlags;
     float projW = projectedCenter.w;
 
-    // 2DGS: extract normal from view-space covariance (same as splatVertex path)
-    float3 meshViewCenter = float3(0);
-    float3 meshViewNormal = float3(0);
-    if (use2DGS) {
-        float3x3 Vrk = float3x3(
-            splat.covA.x, splat.covA.y, splat.covA.z,
-            splat.covA.y, splat.covB.x, splat.covB.y,
-            splat.covA.z, splat.covB.y, splat.covB.z
-        );
-        float3x3 W = float3x3(uniforms.viewMatrix[0].xyz,
-                               uniforms.viewMatrix[1].xyz,
-                               uniforms.viewMatrix[2].xyz);
-        float3x3 covView = W * Vrk * transpose(W);
-
-        float3 c0 = float3(covView[1][1]*covView[2][2] - covView[1][2]*covView[1][2],
-                            covView[0][2]*covView[1][2] - covView[0][1]*covView[2][2],
-                            covView[0][1]*covView[1][2] - covView[0][2]*covView[1][1]);
-        float3 c1 = float3(covView[0][2]*covView[1][2] - covView[0][1]*covView[2][2],
-                            covView[0][0]*covView[2][2] - covView[0][2]*covView[0][2],
-                            covView[0][1]*covView[0][2] - covView[0][0]*covView[1][2]);
-        float3 c2 = float3(covView[0][1]*covView[1][2] - covView[0][2]*covView[1][1],
-                            covView[0][1]*covView[0][2] - covView[0][0]*covView[1][2],
-                            covView[0][0]*covView[1][1] - covView[0][1]*covView[0][1]);
-
-        float n0 = dot(c0, c0), n1 = dot(c1, c1), n2 = dot(c2, c2);
-        float3 normal_view;
-        if (n0 >= n1 && n0 >= n2) {
-            normal_view = c0 * fast::rsqrt(max(n0, 1e-12f));
-        } else if (n1 >= n2) {
-            normal_view = c1 * fast::rsqrt(max(n1, 1e-12f));
-        } else {
-            normal_view = c2 * fast::rsqrt(max(n2, 1e-12f));
-        }
-        if (normal_view.z > 0.0f) normal_view = -normal_view;
-
-        meshViewCenter = viewPos;
-        meshViewNormal = normal_view;
+    half lodBand = half(0);
+    if ((debugFlags & DebugFlagLodTint) != 0) {
+        float dist = length(viewPos);
+        if (dist > uniforms.lodThresholds.z) lodBand = half(3);
+        else if (dist > uniforms.lodThresholds.y) lodBand = half(2);
+        else if (dist > uniforms.lodThresholds.x) lodBand = half(1);
     }
 
     uint vertexBase = threadIndex * VERTICES_PER_SPLAT;
 
     // Generate 4 vertices for this splat's quad (unrolled)
-    // Each vertex now uses pre-scaled axes - just multiply, no division
-
-    // Vertex 0: bottom-left (-1, -1)
     {
-        half2 screenDelta = -scaledAxis1 - scaledAxis2;  // (-1) * axis1 + (-1) * axis2
-
+        float2 screenDelta = -scaledAxis1 - scaledAxis2;
         MeshVertexOutput v0;
-        v0.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v0.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v0.relativePosition = half2(-kBoundsRadius, -kBoundsRadius);
         v0.color = splatColor;
-        v0.lodBand = half(0);
+        v0.lodBand = lodBand;
         v0.debugFlags = debugFlags;
         v0.splatID = actualSplatIndex;
-        v0.viewCenter = meshViewCenter;
-        v0.viewNormal = meshViewNormal;
-        v0.viewTangentU = float3(0);
-        v0.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 0, v0);
     }
 
-    // Vertex 1: top-left (-1, 1)
     {
-        half2 screenDelta = -scaledAxis1 + scaledAxis2;  // (-1) * axis1 + (1) * axis2
-
+        float2 screenDelta = -scaledAxis1 + scaledAxis2;
         MeshVertexOutput v1;
-        v1.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v1.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v1.relativePosition = half2(-kBoundsRadius, kBoundsRadius);
         v1.color = splatColor;
-        v1.lodBand = half(0);
+        v1.lodBand = lodBand;
         v1.debugFlags = debugFlags;
         v1.splatID = actualSplatIndex;
-        v1.viewCenter = meshViewCenter;
-        v1.viewNormal = meshViewNormal;
-        v1.viewTangentU = float3(0);
-        v1.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 1, v1);
     }
 
-    // Vertex 2: bottom-right (1, -1)
     {
-        half2 screenDelta = scaledAxis1 - scaledAxis2;  // (1) * axis1 + (-1) * axis2
-
+        float2 screenDelta = scaledAxis1 - scaledAxis2;
         MeshVertexOutput v2;
-        v2.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v2.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v2.relativePosition = half2(kBoundsRadius, -kBoundsRadius);
         v2.color = splatColor;
-        v2.lodBand = half(0);
+        v2.lodBand = lodBand;
         v2.debugFlags = debugFlags;
         v2.splatID = actualSplatIndex;
-        v2.viewCenter = meshViewCenter;
-        v2.viewNormal = meshViewNormal;
-        v2.viewTangentU = float3(0);
-        v2.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 2, v2);
     }
 
-    // Vertex 3: top-right (1, 1)
     {
-        half2 screenDelta = scaledAxis1 + scaledAxis2;  // (1) * axis1 + (1) * axis2
-
+        float2 screenDelta = scaledAxis1 + scaledAxis2;
         MeshVertexOutput v3;
-        v3.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v3.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v3.relativePosition = half2(kBoundsRadius, kBoundsRadius);
         v3.color = splatColor;
-        v3.lodBand = half(0);
+        v3.lodBand = lodBand;
         v3.debugFlags = debugFlags;
         v3.splatID = actualSplatIndex;
-        v3.viewCenter = meshViewCenter;
-        v3.viewNormal = meshViewNormal;
-        v3.viewTangentU = float3(0);
-        v3.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 3, v3);
     }
 
     // Generate 2 triangles for this splat's quad
     uint triangleBase = threadIndex * TRIANGLES_PER_SPLAT;
     
-    // Triangle 0: vertices 0, 1, 2
     outputMesh.set_index(triangleBase * 3 + 0, vertexBase + 0);
     outputMesh.set_index(triangleBase * 3 + 1, vertexBase + 1);
     outputMesh.set_index(triangleBase * 3 + 2, vertexBase + 2);
-    
-    // Triangle 1: vertices 1, 2, 3
     outputMesh.set_index(triangleBase * 3 + 3, vertexBase + 1);
     outputMesh.set_index(triangleBase * 3 + 4, vertexBase + 2);
     outputMesh.set_index(triangleBase * 3 + 5, vertexBase + 3);
 }
-
-// =============================================================================
-// MARK: - Mesh Shader with Precomputed Data (Metal 4 TensorOps)
-// - Uses precomputed covariance and axes from batch compute pass
-// - Skips covariance calculation entirely (major performance win)
-// =============================================================================
 
 #if __METAL_VERSION__ >= 400
 [[user_annotation("splat_mesh_shader_precomputed")]]
@@ -485,10 +433,10 @@ void splatMeshShader(
 void splatMeshShaderPrecomputed(
     SplatMeshType outputMesh,
     const object_data MeshletPayload& payload [[payload]],
-    constant Splat* splatArray [[buffer(BufferIndexSplat)]],
+    const device Splat* splatArray [[buffer(BufferIndexSplat)]],
     constant UniformsArray& uniformsArray [[buffer(BufferIndexUniforms)]],
-    constant int32_t* sortedIndices [[buffer(BufferIndexSortedIndices)]],
-    constant PrecomputedSplat* precomputed [[buffer(BufferIndexPrecomputed)]],
+    const device int32_t* sortedIndices [[buffer(BufferIndexSortedIndices)]],
+    const device PrecomputedSplat* precomputed [[buffer(BufferIndexPrecomputed)]],
     uint threadIndex [[thread_index_in_threadgroup]]
 ) {
     Uniforms uniforms = uniformsArray.uniforms[0];
@@ -505,22 +453,21 @@ void splatMeshShaderPrecomputed(
     uint localIndex = payload.visibleLocalIndices[threadIndex];
     uint globalSortedIndex = payload.meshletStartIndex + localIndex;
     if (globalSortedIndex >= uniforms.splatCount) {
+        emitDegenerateMeshQuad(outputMesh, threadIndex);
         return;
     }
     uint actualSplatIndex = uint(sortedIndices[globalSortedIndex]);
     if (actualSplatIndex >= uniforms.totalSplatCount) {
+        emitDegenerateMeshQuad(outputMesh, threadIndex);
         return;
     }
 
-    // Read precomputed data instead of computing covariance
     PrecomputedSplat pre = precomputed[actualSplatIndex];
-
-    // Skip culled splats (already determined in precompute pass)
     if (pre.visible == 0) {
+        emitDegenerateMeshQuad(outputMesh, threadIndex);
         return;
     }
 
-    // Use precomputed axes directly (no covariance calculation needed!)
     float2 axis1 = pre.axis1;
     float2 axis2 = pre.axis2;
     float4 projectedCenter = pre.clipPosition;
@@ -531,93 +478,72 @@ void splatMeshShaderPrecomputed(
     uint debugFlags = uniforms.debugFlags;
     float projW = projectedCenter.w;
 
-    // Pre-compute scale factor ONCE (saves 3 divisions per splat)
-    half2 scaleFactor = (2.0h * kBoundsRadius) / half2(uniforms.screenSize);
-    half2 scaledAxis1 = half2(axis1) * scaleFactor;
-    half2 scaledAxis2 = half2(axis2) * scaleFactor;
+    float2 scaleFactor = (2.0f * float(kBoundsRadius)) / float2(uniforms.screenSize);
+    float2 scaledAxis1 = axis1 * scaleFactor;
+    float2 scaledAxis2 = axis2 * scaleFactor;
 
     uint vertexBase = threadIndex * VERTICES_PER_SPLAT;
 
-    // Generate 4 vertices for this splat's quad (unrolled, same as standard mesh shader)
-    // Precomputed path: 2DGS fields zeroed (normal extraction requires raw covariance)
-
-    // Vertex 0: bottom-left (-1, -1)
     {
-        half2 screenDelta = -scaledAxis1 - scaledAxis2;
+        float2 screenDelta = -scaledAxis1 - scaledAxis2;
         MeshVertexOutput v0;
-        v0.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v0.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v0.relativePosition = half2(-kBoundsRadius, -kBoundsRadius);
         v0.color = splatColor;
         v0.lodBand = half(0);
         v0.debugFlags = debugFlags;
         v0.splatID = actualSplatIndex;
-        v0.viewCenter = float3(0); v0.viewNormal = float3(0);
-        v0.viewTangentU = float3(0); v0.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 0, v0);
     }
 
-    // Vertex 1: top-left (-1, 1)
     {
-        half2 screenDelta = -scaledAxis1 + scaledAxis2;
+        float2 screenDelta = -scaledAxis1 + scaledAxis2;
         MeshVertexOutput v1;
-        v1.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v1.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v1.relativePosition = half2(-kBoundsRadius, kBoundsRadius);
         v1.color = splatColor;
         v1.lodBand = half(0);
         v1.debugFlags = debugFlags;
         v1.splatID = actualSplatIndex;
-        v1.viewCenter = float3(0); v1.viewNormal = float3(0);
-        v1.viewTangentU = float3(0); v1.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 1, v1);
     }
 
-    // Vertex 2: bottom-right (1, -1)
     {
-        half2 screenDelta = scaledAxis1 - scaledAxis2;
+        float2 screenDelta = scaledAxis1 - scaledAxis2;
         MeshVertexOutput v2;
-        v2.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v2.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v2.relativePosition = half2(kBoundsRadius, -kBoundsRadius);
         v2.color = splatColor;
         v2.lodBand = half(0);
         v2.debugFlags = debugFlags;
         v2.splatID = actualSplatIndex;
-        v2.viewCenter = float3(0); v2.viewNormal = float3(0);
-        v2.viewTangentU = float3(0); v2.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 2, v2);
     }
 
-    // Vertex 3: top-right (1, 1)
     {
-        half2 screenDelta = scaledAxis1 + scaledAxis2;
+        float2 screenDelta = scaledAxis1 + scaledAxis2;
         MeshVertexOutput v3;
-        v3.position = float4(projectedCenter.x + float(screenDelta.x) * projW,
-                             projectedCenter.y + float(screenDelta.y) * projW,
+        v3.position = float4(projectedCenter.x + screenDelta.x * projW,
+                             projectedCenter.y + screenDelta.y * projW,
                              projectedCenter.z, projW);
         v3.relativePosition = half2(kBoundsRadius, kBoundsRadius);
         v3.color = splatColor;
         v3.lodBand = half(0);
         v3.debugFlags = debugFlags;
         v3.splatID = actualSplatIndex;
-        v3.viewCenter = float3(0); v3.viewNormal = float3(0);
-        v3.viewTangentU = float3(0); v3.viewTangentV = float3(0);
         outputMesh.set_vertex(vertexBase + 3, v3);
     }
 
-    // Generate 2 triangles for this splat's quad
     uint triangleBase = threadIndex * TRIANGLES_PER_SPLAT;
-
-    // Triangle 0: vertices 0, 1, 2
     outputMesh.set_index(triangleBase * 3 + 0, vertexBase + 0);
     outputMesh.set_index(triangleBase * 3 + 1, vertexBase + 1);
     outputMesh.set_index(triangleBase * 3 + 2, vertexBase + 2);
-
-    // Triangle 1: vertices 1, 2, 3
     outputMesh.set_index(triangleBase * 3 + 3, vertexBase + 1);
     outputMesh.set_index(triangleBase * 3 + 4, vertexBase + 2);
     outputMesh.set_index(triangleBase * 3 + 5, vertexBase + 3);
@@ -632,16 +558,18 @@ void splatMeshShaderPrecomputed(
 [[user_annotation("splat_mesh_fragment_metal4")]]
 #endif
 fragment half4 meshSplatFragmentShader(MeshVertexOutput in [[stage_in]]) {
-    half distanceSquared = dot(in.relativePosition, in.relativePosition);
-    if (distanceSquared > kBoundsRadiusSquared) {
+    half alpha = splatFragmentAlpha(in.relativePosition, in.color.a);
+    if (alpha == half(0)) {
         discard_fragment();
     }
-    
-    half alpha = splatFragmentAlpha(in.relativePosition, in.color.a);
     half3 color = in.color.rgb;
     
     if ((in.debugFlags & DebugFlagLodTint) != 0) {
-        color = mix(color, lodTintForBand(in.lodBand), half(0.5));
+        color = lodTintForBand(in.lodBand);
+    }
+    if ((in.debugFlags & DebugFlagOverdraw) != 0) {
+        half intensity = clamp(alpha + 0.05h, 0.05h, 1.0h);
+        color = half3(intensity);
     }
     
     return half4(color * alpha, alpha);

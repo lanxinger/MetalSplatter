@@ -97,17 +97,17 @@ inline void atomicMaxFloatMorton(device atomic_uint* addr, float val) {
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void computeBoundsForMorton(
-    constant Splat* splats [[buffer(0)]],
+    const device Splat* splats [[buffer(0)]],
     device atomic_uint* bounds [[buffer(1)]],  // Consolidated: [minX, minY, minZ, maxX, maxY, maxZ]
     constant uint& splatCount [[buffer(2)]],
     uint index [[thread_position_in_grid]],
-    uint localIndex [[thread_position_in_threadgroup]],
     uint simdLaneId [[thread_index_in_simdgroup]],
-    uint simdGroupId [[simdgroup_index_in_threadgroup]]
+    uint simdGroupId [[simdgroup_index_in_threadgroup]],
+    uint numSimdGroups [[simdgroups_per_threadgroup]]
 ) {
-    // Threadgroup storage for SIMD-group results (8 SIMD groups of 32 threads = 256 threads)
-    threadgroup float3 tgMin[8];
-    threadgroup float3 tgMax[8];
+    // Threadgroup storage for SIMD-group results (up to 16 SIMD groups for 256 threads with width 16 or 32)
+    threadgroup float3 tgMin[16];
+    threadgroup float3 tgMax[16];
 
     // Initialize thread-local bounds
     float3 threadMin = float3(INFINITY);
@@ -119,7 +119,7 @@ kernel void computeBoundsForMorton(
         threadMax = pos;
     }
 
-    // Phase 1: SIMD-group reduction (32 threads -> 1 value)
+    // Phase 1: SIMD-group reduction
     float3 simdMin = float3(
         simd_min(threadMin.x),
         simd_min(threadMin.y),
@@ -132,22 +132,18 @@ kernel void computeBoundsForMorton(
     );
 
     // First lane of each SIMD group writes to threadgroup memory
-    if (simdLaneId == 0) {
+    if (simdLaneId == 0 && simdGroupId < 16) {
         tgMin[simdGroupId] = simdMin;
         tgMax[simdGroupId] = simdMax;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase 2: Threadgroup reduction (8 SIMD groups -> 1 value)
-    // All lanes in SIMD group 0 must participate uniformly in simd_min/simd_max
-    // to avoid undefined behavior from divergent control flow.
-    // Lanes >= 8 use neutral values that don't affect the reduction result.
+    // Phase 2: Threadgroup reduction across active SIMD groups
     if (simdGroupId == 0) {
-        // Lanes 0-7 load from threadgroup memory, lanes 8-31 use neutral values
-        float3 tMin = (simdLaneId < 8) ? tgMin[simdLaneId] : float3(INFINITY);
-        float3 tMax = (simdLaneId < 8) ? tgMax[simdLaneId] : float3(-INFINITY);
+        uint activeGroups = min(numSimdGroups, 16u);
+        float3 tMin = (simdLaneId < activeGroups) ? tgMin[simdLaneId] : float3(INFINITY);
+        float3 tMax = (simdLaneId < activeGroups) ? tgMax[simdLaneId] : float3(-INFINITY);
 
-        // All 32 lanes participate uniformly in SIMD reduction
         tMin.x = simd_min(tMin.x);
         tMin.y = simd_min(tMin.y);
         tMin.z = simd_min(tMin.z);
@@ -169,7 +165,9 @@ kernel void computeBoundsForMorton(
 
 // Reset bounds buffer before computation
 [[kernel]]
-kernel void resetBoundsForMorton(device atomic_uint* bounds [[buffer(0)]]) {
+kernel void resetBoundsForMorton(device atomic_uint* bounds [[buffer(0)]],
+                                 uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
     uint posInf = as_type<uint>(INFINITY);
     uint negInf = as_type<uint>(-INFINITY);
 
@@ -185,14 +183,15 @@ kernel void resetBoundsForMorton(device atomic_uint* bounds [[buffer(0)]]) {
 // Uses double-buffering: reads from source, writes to destination
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void reorderSplatsByMorton(
-    constant Splat* sourceSplats [[buffer(0)]],
+    const device Splat* sourceSplats [[buffer(0)]],
     device Splat* destSplats [[buffer(1)]],
-    constant uint* sortedIndices [[buffer(2)]],
+    const device uint* sortedIndices [[buffer(2)]],
     constant uint& splatCount [[buffer(3)]],
     uint index [[thread_position_in_grid]]
 ) {
     if (index >= splatCount) return;
 
     uint sourceIndex = sortedIndices[index];
+    if (sourceIndex >= splatCount) return;
     destSplats[index] = sourceSplats[sourceIndex];
 }

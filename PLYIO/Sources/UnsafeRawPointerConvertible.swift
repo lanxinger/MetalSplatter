@@ -76,16 +76,17 @@ public extension BinaryInteger where Self: UnsafeRawPointerConvertible, Self: En
 
     @discardableResult
     func store(to data: UnsafeMutableRawPointer, at offset: Int, bigEndian: Bool) -> Int {
-        let value = (bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian) ? self : byteSwapped
-        data.storeBytes(of: value, toByteOffset: offset, as: Self.self)
+        var value = (bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian) ? self : byteSwapped
+        withUnsafeBytes(of: &value) { src in
+            guard let baseAddress = src.baseAddress else { return }
+            (data + offset).copyMemory(from: baseAddress, byteCount: MemoryLayout<Self>.size)
+        }
         return Self.byteWidth
     }
 
     @discardableResult
     func store(to data: UnsafeMutableRawPointer, bigEndian: Bool) -> Int {
-        let value = (bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian) ? self : byteSwapped
-        data.storeBytes(of: value, as: Self.self)
-        return Self.byteWidth
+        store(to: data, at: 0, bigEndian: bigEndian)
     }
 
     @discardableResult
@@ -98,8 +99,11 @@ public extension BinaryInteger where Self: UnsafeRawPointerConvertible, Self: En
             }
         } else {
             for (index, value) in values.enumerated() {
-                let byteSwapped = value.byteSwapped
-                data.storeBytes(of: byteSwapped, toByteOffset: offset + index * byteWidth, as: Self.self)
+                var byteSwapped = value.byteSwapped
+                withUnsafeBytes(of: &byteSwapped) { src in
+                    guard let baseAddress = src.baseAddress else { return }
+                    (data + offset + index * byteWidth).copyMemory(from: baseAddress, byteCount: MemoryLayout<Self>.size)
+                }
             }
         }
         return values.count * byteWidth
@@ -107,19 +111,7 @@ public extension BinaryInteger where Self: UnsafeRawPointerConvertible, Self: En
 
     @discardableResult
     static func store(_ values: [Self], to data: UnsafeMutableRawPointer, bigEndian: Bool) -> Int {
-        guard !values.isEmpty else { return 0 }
-        if bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian {
-            values.withUnsafeBytes {
-                guard let baseAddress = $0.baseAddress else { return }
-                data.copyMemory(from: baseAddress, byteCount: values.count * byteWidth)
-            }
-        } else {
-            for (index, value) in values.enumerated() {
-                let byteSwapped = value.byteSwapped
-                data.storeBytes(of: byteSwapped, toByteOffset: index * byteWidth, as: Self.self)
-            }
-        }
-        return values.count * byteWidth
+        store(values, to: data, at: 0, bigEndian: bigEndian)
     }
 }
 
@@ -167,16 +159,17 @@ public extension BinaryFloatingPoint where Self: UnsafeRawPointerConvertible, Se
 
     @discardableResult
     func store(to data: UnsafeMutableRawPointer, at offset: Int, bigEndian: Bool) -> Int {
-        let value = (bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian) ? bitPattern : bitPattern.byteSwapped
-        data.storeBytes(of: value, toByteOffset: offset, as: BitPattern.self)
+        var value = (bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian) ? bitPattern : bitPattern.byteSwapped
+        withUnsafeBytes(of: &value) { src in
+            guard let baseAddress = src.baseAddress else { return }
+            (data + offset).copyMemory(from: baseAddress, byteCount: MemoryLayout<BitPattern>.size)
+        }
         return Self.byteWidth
     }
 
     @discardableResult
     func store(to data: UnsafeMutableRawPointer, bigEndian: Bool) -> Int {
-        let value = (bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian) ? bitPattern : bitPattern.byteSwapped
-        data.storeBytes(of: value, as: BitPattern.self)
-        return Self.byteWidth
+        store(to: data, at: 0, bigEndian: bigEndian)
     }
 
     @discardableResult
@@ -189,8 +182,11 @@ public extension BinaryFloatingPoint where Self: UnsafeRawPointerConvertible, Se
             }
         } else {
             for (index, value) in values.enumerated() {
-                let byteSwapped = value.bitPattern.byteSwapped
-                data.storeBytes(of: byteSwapped, toByteOffset: offset + index * byteWidth, as: BitPattern.self)
+                var byteSwapped = value.bitPattern.byteSwapped
+                withUnsafeBytes(of: &byteSwapped) { src in
+                    guard let baseAddress = src.baseAddress else { return }
+                    (data + offset + index * byteWidth).copyMemory(from: baseAddress, byteCount: MemoryLayout<BitPattern>.size)
+                }
             }
         }
         return values.count * byteWidth
@@ -198,19 +194,7 @@ public extension BinaryFloatingPoint where Self: UnsafeRawPointerConvertible, Se
 
     @discardableResult
     static func store(_ values: [Self], to data: UnsafeMutableRawPointer, bigEndian: Bool) -> Int {
-        guard !values.isEmpty else { return 0 }
-        if bigEndian == UnsafeRawPointerConvertibleConstants.isBigEndian {
-            values.withUnsafeBytes {
-                guard let baseAddress = $0.baseAddress else { return }
-                data.copyMemory(from: baseAddress, byteCount: values.count * byteWidth)
-            }
-        } else {
-            for (index, value) in values.enumerated() {
-                let byteSwapped = value.bitPattern.byteSwapped
-                data.storeBytes(of: byteSwapped, toByteOffset: index * byteWidth, as: BitPattern.self)
-            }
-        }
-        return values.count * byteWidth
+        store(values, to: data, at: 0, bigEndian: bigEndian)
     }
 }
 

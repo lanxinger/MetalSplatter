@@ -54,7 +54,9 @@ inline float3 sphericalHarmonicsDirection(float3 position,
     float3 viewDirection = isOrthographic
         ? float3(0, 0, -1)
         : (appearanceViewMatrix * float4(position, 1)).xyz;
-    return normalize(transpose(rotation) * viewDirection);
+    float3 localDir = transpose(rotation) * viewDirection;
+    float lenSq = dot(localDir, localDir);
+    return lenSq > 1e-12f ? (localDir * rsqrt(lenSq)) : float3(0.0f, 0.0f, -1.0f);
 }
 
 // The colour a splat draws with, display-encoded. SH colour isn't packed into RGBA8 or limited to 1:
@@ -94,9 +96,9 @@ half4 fastSHSplatColor(SplatSH splatSH,
 inline FragmentIn fastSHSplatVertex(uint vertexID,
                                     uint instanceID,
                                     ushort amplificationID,
-                                    constant SplatSH* splatArray,
+                                    const device SplatSH* splatArray,
                                     constant UniformsArray &uniformsArray,
-                                    constant int32_t* sortedIndices,
+                                    const device int32_t* sortedIndices,
                                     const device uchar *editStates,
                                     const device ushort *transformIndices,
                                     const device float4x4 *transformPalette,
@@ -106,37 +108,43 @@ inline FragmentIn fastSHSplatVertex(uint vertexID,
     
     uint logicalSplatID = instanceID * uniforms.indexedSplatCount + (vertexID / 4);
     if (logicalSplatID >= uniforms.splatCount) {
-        FragmentIn out;
-        out.position = float4(1, 1, 0, 1);
-        out.relativePosition = half2(0);
-        out.color = half4(0);
-        out.lodBand = 0;
-        out.debugFlags = 0;
-        out.splatID = 0;
-        return out;
+        return culledFragment(0);
     }
 
     // Use sorted index to access splat in depth-sorted order
     uint actualSplatID = uint(sortedIndices[logicalSplatID]);
     // Defensive guard for transient stale/corrupt sorted indices
     if (actualSplatID >= uniforms.totalSplatCount) {
-        FragmentIn out;
-        out.position = float4(1, 1, 0, 1);
-        out.relativePosition = half2(0);
-        out.color = half4(0);
-        out.lodBand = 0;
-        out.debugFlags = 0;
-        out.splatID = 0;
-        return out;
+        return culledFragment(0);
     }
+
+    // Cull hidden/deleted splats BEFORE loading SplatSH or evaluating spherical harmonics
+    uint editState = editStates != nullptr ? editStates[actualSplatID] : 0u;
+    if ((editState & ((1u << 1) | (1u << 3))) != 0u) {
+        return culledFragment(actualSplatID);
+    }
+
     SplatSH splatSH = splatArray[actualSplatID];
     float4x4 appearanceViewMatrix = uniforms.viewMatrix;
+    float3 worldPos = float3(splatSH.position);
     if (transformIndices != nullptr && transformPalette != nullptr) {
         uint transformIndex = transformIndices[actualSplatID];
         if (transformIndex != 0u) {
-            appearanceViewMatrix = appearanceViewMatrix * transformPalette[transformIndex];
+            float4x4 editTransform = transformPalette[transformIndex];
+            appearanceViewMatrix = appearanceViewMatrix * editTransform;
+            worldPos = (editTransform * float4(worldPos, 1.0f)).xyz;
         }
     }
+
+    // Early behind-camera check before paying up to 24 half3 loads + degree-4 SH evaluation
+    float3 viewPos = uniforms.viewMatrix[0].xyz * worldPos.x +
+                     uniforms.viewMatrix[1].xyz * worldPos.y +
+                     uniforms.viewMatrix[2].xyz * worldPos.z +
+                     uniforms.viewMatrix[3].xyz;
+    if (viewPos.z >= 0.0f) {
+        return culledFragment(actualSplatID);
+    }
+
     Splat splat;
     splat.position = splatSH.position;
     splat.packedColor = 0;
@@ -144,7 +152,6 @@ inline FragmentIn fastSHSplatVertex(uint vertexID,
     splat.covA = splatSH.covA;
     splat.covB = splatSH.covB;
     half4 color = fastSHSplatColor(splatSH, uniforms, appearanceViewMatrix, shPalette, params);
-    uint editState = editStates != nullptr ? editStates[actualSplatID] : 0u;
 
     return splatVertex(splat,
                        color,
@@ -159,9 +166,9 @@ inline FragmentIn fastSHSplatVertex(uint vertexID,
 vertex FragmentIn fastSHSplatVertexShader(uint vertexID [[vertex_id]],
                                           uint instanceID [[instance_id]],
                                           ushort amplificationID [[amplification_id]],
-                                          constant SplatSH* splatArray [[ buffer(BufferIndexSplat) ]],
+                                          const device SplatSH* splatArray [[ buffer(BufferIndexSplat) ]],
                                           constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]],
-                                          constant int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
+                                          const device int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
                                           device const half3* shPalette [[ buffer(FastSHBufferIndexPalette) ]],
                                           constant FastSHParams& params [[ buffer(FastSHBufferIndexParams) ]]) {
     return fastSHSplatVertex(vertexID,
@@ -180,9 +187,9 @@ vertex FragmentIn fastSHSplatVertexShader(uint vertexID [[vertex_id]],
 vertex FragmentIn fastSHSplatVertexShaderEditing(uint vertexID [[vertex_id]],
                                                  uint instanceID [[instance_id]],
                                                  ushort amplificationID [[amplification_id]],
-                                                 constant SplatSH* splatArray [[ buffer(BufferIndexSplat) ]],
+                                                 const device SplatSH* splatArray [[ buffer(BufferIndexSplat) ]],
                                                  constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]],
-                                                 constant int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
+                                                 const device int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
                                                  const device uchar *editStates [[ buffer(BufferIndexEditState) ]],
                                                  const device ushort *transformIndices [[ buffer(BufferIndexTransformIndex) ]],
                                                  const device float4x4 *transformPalette [[ buffer(BufferIndexTransformPalette) ]],
@@ -211,9 +218,9 @@ fragment half4 fastSHSplatFragmentShader(FragmentIn in [[stage_in]]) {
 vertex FragmentIn textureSHSplatVertexShader(uint vertexID [[vertex_id]],
                                             uint instanceID [[instance_id]],
                                             ushort amplificationID [[amplification_id]],
-                                            constant SplatSH* splatArray [[ buffer(BufferIndexSplat) ]],
+                                            const device SplatSH* splatArray [[ buffer(BufferIndexSplat) ]],
                                             constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]],
-                                            constant int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
+                                            const device int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
                                             const device uchar *editStates [[ buffer(BufferIndexEditState) ]],
                                             const device ushort *transformIndices [[ buffer(BufferIndexTransformIndex) ]],
                                             const device float4x4 *transformPalette [[ buffer(BufferIndexTransformPalette) ]],

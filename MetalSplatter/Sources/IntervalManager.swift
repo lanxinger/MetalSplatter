@@ -168,6 +168,11 @@ public class IntervalManager {
     @discardableResult
     public func buildIntervalTexture(totalSplatCount: Int) -> MTLTexture? {
         guard totalSplatCount > 0 else { return nil }
+        // Metal 1D textures have a hardware max width of 16,384 on Apple Silicon
+        guard totalSplatCount <= 16_384 else {
+            Self.log.warning("totalSplatCount (\(totalSplatCount)) exceeds Metal 1D texture width limit (16384); use buffer-based interval lookup instead")
+            return nil
+        }
 
         // Create texture descriptor for 1D lookup
         // Using RG32Uint: R = interval index, G = local offset within interval
@@ -189,9 +194,8 @@ public class IntervalManager {
             return nil
         }
 
-        // Build lookup data on CPU
-        // For each global splat index, store which interval it belongs to and its local offset
-        var lookupData = [SIMD2<UInt32>](repeating: SIMD2<UInt32>(0, 0), count: totalSplatCount)
+        // Build lookup data on CPU: initialize inactive entries to 0xFFFFFFFF (matches IntervalRemap.metal)
+        var lookupData = [SIMD2<UInt32>](repeating: SIMD2<UInt32>(.max, 0), count: totalSplatCount)
 
         for (intervalIdx, interval) in activeIntervals.enumerated() {
             for i in interval.sourceStart..<interval.sourceEnd {

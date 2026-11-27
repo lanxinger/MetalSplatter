@@ -12,8 +12,8 @@ struct FrustumCullData {
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void frustumCullSplats(uint index [[thread_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]],
-                             uint tgid [[threadgroup_position_in_grid]],
-                             constant Splat* inputSplats [[ buffer(0) ]],
+                             uint tgSize [[threads_per_threadgroup]],
+                             const device Splat* inputSplats [[ buffer(0) ]],
                              device uint* visibleIndices [[ buffer(1) ]],
                              device atomic_uint* visibleCount [[ buffer(2) ]],
                              constant FrustumCullData& cullData [[ buffer(3) ]],
@@ -111,7 +111,7 @@ kernel void frustumCullSplats(uint index [[thread_position_in_grid]],
 
     uint localCount = min(atomic_load_explicit(&localVisibleCount, memory_order_relaxed), 256u);
     // Each thread writes a subset of the local visible indices in parallel
-    for (uint i = tid; i < localCount; i += 256) {
+    for (uint i = tid; i < localCount; i += tgSize) {
         uint globalIdx = globalStartIdx + i;
         if (globalIdx < splatCount) {
             visibleIndices[globalIdx] = localVisibleIndices[i];
@@ -122,8 +122,8 @@ kernel void frustumCullSplats(uint index [[thread_position_in_grid]],
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void frustumCullSplatsNoEdit(uint index [[thread_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]],
-                                    uint tgid [[threadgroup_position_in_grid]],
-                                    constant Splat* inputSplats [[ buffer(0) ]],
+                                    uint tgSize [[threads_per_threadgroup]],
+                                    const device Splat* inputSplats [[ buffer(0) ]],
                                     device uint* visibleIndices [[ buffer(1) ]],
                                     device atomic_uint* visibleCount [[ buffer(2) ]],
                                     constant FrustumCullData& cullData [[ buffer(3) ]],
@@ -191,7 +191,7 @@ kernel void frustumCullSplatsNoEdit(uint index [[thread_position_in_grid]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint localCount = min(atomic_load_explicit(&localVisibleCount, memory_order_relaxed), 256u);
-    for (uint i = tid; i < localCount; i += 256) {
+    for (uint i = tid; i < localCount; i += tgSize) {
         uint globalIdx = globalStartIdx + i;
         if (globalIdx < splatCount) {
             visibleIndices[globalIdx] = localVisibleIndices[i];
@@ -217,13 +217,17 @@ struct DrawIndexedIndirectArguments {
 kernel void generateIndirectDrawArguments(device DrawIndexedIndirectArguments* drawArgs [[buffer(0)]],
                                           device atomic_uint* visibleCount [[buffer(1)]],
                                           constant uint& indicesPerSplat [[buffer(2)]],   // 6 for triangles
-                                          constant uint& maxIndexedSplatCount [[buffer(3)]]) {
+                                          constant uint& maxIndexedSplatCount [[buffer(3)]],
+                                          uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+
     // Read the visible count (set by frustumCullSplats)
     uint visible = atomic_load_explicit(visibleCount, memory_order_relaxed);
     
     // Calculate instance count based on indexed splat batching
-    uint indexedCount = min(visible, maxIndexedSplatCount);
-    uint instanceCount = (visible + maxIndexedSplatCount - 1) / maxIndexedSplatCount;
+    uint safeMax = max(maxIndexedSplatCount, 1u);
+    uint indexedCount = min(visible, safeMax);
+    uint instanceCount = (visible == 0) ? 0u : ((visible + safeMax - 1u) / safeMax);
     
     // Populate indirect draw arguments
     drawArgs->indexCount = indexedCount * indicesPerSplat;  // 6 indices per splat (2 triangles)
@@ -235,6 +239,8 @@ kernel void generateIndirectDrawArguments(device DrawIndexedIndirectArguments* d
 
 // Reset visible count before culling pass
 [[kernel]]
-kernel void resetVisibleCount(device atomic_uint* visibleCount [[buffer(0)]]) {
+kernel void resetVisibleCount(device atomic_uint* visibleCount [[buffer(0)]],
+                              uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
     atomic_store_explicit(visibleCount, 0, memory_order_relaxed);
 }

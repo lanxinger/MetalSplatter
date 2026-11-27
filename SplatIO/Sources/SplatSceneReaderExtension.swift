@@ -1,13 +1,16 @@
 import Foundation
 
-/// Error thrown when scene reading times out
+/// Error thrown when scene reading times out or fails without a specific error
 public enum SplatSceneReaderError: LocalizedError {
     case timeout
+    case unknown
 
     public var errorDescription: String? {
         switch self {
         case .timeout:
             return "Scene reading timed out"
+        case .unknown:
+            return "Scene reading failed with an unknown error"
         }
     }
 }
@@ -23,11 +26,12 @@ extension SplatSceneReader {
         // Timeout of 5 minutes handles very large files while preventing infinite hangs.
         try collector.waitForCompletion(timeout: 300.0)
 
-        if let error = collector.error {
+        let result = collector.takeResult()
+        if let error = result.error {
             throw error
         }
 
-        return collector.points
+        return result.points
     }
 
     /// Reads the scene and reorders points using Morton code ordering for improved GPU cache coherency.
@@ -52,9 +56,10 @@ extension SplatSceneReader {
 }
 
 /// Helper class to collect points from a delegate-based reader
-private class PointCollector: SplatSceneReaderDelegate {
-    var points: [SplatScenePoint] = []
-    var error: Error?
+private final class PointCollector: SplatSceneReaderDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var points: [SplatScenePoint] = []
+    private var error: Error?
     private let semaphore = DispatchSemaphore(value: 0)
     private var completed = false
 
@@ -64,33 +69,56 @@ private class PointCollector: SplatSceneReaderDelegate {
 
     func didStartReading(withPointCount pointCount: UInt32?) {
         if let count = pointCount {
+            lock.lock()
             points.reserveCapacity(min(Int(count), Self.maximumReservation))
+            lock.unlock()
         }
     }
 
     func didRead(points: [SplatScenePoint]) {
+        lock.lock()
         self.points.append(contentsOf: points)
+        lock.unlock()
     }
 
     func didFinishReading() {
+        lock.lock()
+        let shouldSignal = !completed
         completed = true
-        semaphore.signal()
+        lock.unlock()
+        if shouldSignal {
+            semaphore.signal()
+        }
     }
 
     func didFailReading(withError error: Error?) {
-        self.error = error
+        lock.lock()
+        let shouldSignal = !completed
+        self.error = error ?? SplatSceneReaderError.unknown
         completed = true
-        semaphore.signal()
+        lock.unlock()
+        if shouldSignal {
+            semaphore.signal()
+        }
     }
 
     /// Wait for the reading to complete with a timeout
     func waitForCompletion(timeout: TimeInterval) throws {
+        lock.lock()
+        let alreadyCompleted = completed
+        lock.unlock()
         // If already completed (synchronous read), return immediately
-        if completed { return }
+        if alreadyCompleted { return }
 
         let result = semaphore.wait(timeout: .now() + timeout)
         if result == .timedOut {
             throw SplatSceneReaderError.timeout
         }
+    }
+
+    func takeResult() -> (points: [SplatScenePoint], error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (points, error)
     }
 }

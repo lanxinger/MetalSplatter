@@ -331,7 +331,9 @@ internal enum SplatAnimationEngine {
         let local = point.position - origin
         let t = norm.local
         let targetCenter = SIMD3<Float>(0, (0.5 + 0.5 * pow(abs(1 - 2 * t), 0.2)) * height, 0)
-        let dir = simd_normalize(local - targetCenter)
+        let offset = local - targetCenter
+        let offsetLenSq = simd_length_squared(offset)
+        let dir = (offsetLenSq > 1e-12 && offsetLenSq.isFinite) ? (offset / offsetLenSq.squareRoot()) : SIMD3<Float>(0, 1, 0)
         let targetPoint = targetCenter + dir * radius
 
         var transformed = local
@@ -794,23 +796,26 @@ internal extension SplatRenderer {
             Self.log.error("Failed to allocate animated splat buffer: \(error)")
             return false
         }
-        animatedSplatBuffer.count = 0
+        animatedSplatBuffer.withLockedMutableValues { dst, capacity, count in
+            let writeCount = min(sourceScenePoints.count, capacity)
+            for index in 0..<writeCount {
+                let sourcePoint = sourceScenePoints[index]
+                let sceneIndex = index < animationSceneIndices.count ? Int(animationSceneIndices[index]) : 0
+                var sample = SplatAnimationEngine.apply(
+                    point: sourcePoint,
+                    globalIndex: index,
+                    sceneIndex: sceneIndex,
+                    sceneMetrics: animationSceneMetrics,
+                    configuration: configuration
+                )
 
-        for (index, sourcePoint) in sourceScenePoints.enumerated() {
-            let sceneIndex = index < animationSceneIndices.count ? Int(animationSceneIndices[index]) : 0
-            var sample = SplatAnimationEngine.apply(
-                point: sourcePoint,
-                globalIndex: index,
-                sceneIndex: sceneIndex,
-                sceneMetrics: animationSceneMetrics,
-                configuration: configuration
-            )
+                let tintedColor = simd_clamp(sample.point.color.asLinearFloat * sample.tint, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 4))
+                sample.point.color = .linearFloat(tintedColor)
+                sample.point.rotation = sample.point.rotation.normalized
 
-            let tintedColor = simd_clamp(sample.point.color.asLinearFloat * sample.tint, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 4))
-            sample.point.color = .linearFloat(tintedColor)
-            sample.point.rotation = sample.point.rotation.normalized
-
-            animatedSplatBuffer.append(Splat(sample.point))
+                dst[index] = Splat(sample.point)
+            }
+            count = writeCount
         }
 
         let previousAnimatedBuffer = self.animatedSplatBuffer
@@ -892,12 +897,18 @@ internal extension SplatRenderer {
             return makeSceneMetrics(points: points, sceneCounts: sceneCounts)
         }
 
+        var indicesByScene = [[Int]](repeating: [], count: sceneCounts.count)
+        for (index, rawSceneIndex) in sceneIndices.enumerated() {
+            let sceneIndex = Int(rawSceneIndex)
+            if sceneIndex >= 0 && sceneIndex < sceneCounts.count {
+                indicesByScene[sceneIndex].append(index)
+            }
+        }
+
         var metrics: [SplatAnimationSceneMetrics] = []
         var lowerBound = 0
         for sceneIndex in 0..<sceneCounts.count {
-            let matchingIndices = sceneIndices.enumerated().compactMap { index, value in
-                Int(value) == sceneIndex ? index : nil
-            }
+            let matchingIndices = indicesByScene[sceneIndex]
             guard !matchingIndices.isEmpty else {
                 continue
             }

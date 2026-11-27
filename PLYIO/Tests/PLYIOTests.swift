@@ -114,6 +114,97 @@ final class PLYIOTests: XCTestCase {
         XCTAssertNotNil(content.header)
     }
 
+    func testUnalignedBinaryRoundTrip() throws {
+        let header = PLYHeader(
+            format: .binaryLittleEndian,
+            version: "1.0",
+            elements: [
+                PLYHeader.Element(
+                    name: "vertex",
+                    count: 2,
+                    properties: [
+                        PLYHeader.Property(name: "tag", type: .primitive(.uint8)),
+                        PLYHeader.Property(name: "x", type: .primitive(.float32)),
+                        PLYHeader.Property(name: "w", type: .primitive(.float64))
+                    ]
+                )
+            ]
+        )
+        let elements = [
+            PLYElement(properties: [.uint8(7), .float32(1.25), .float64(-3.5)]),
+            PLYElement(properties: [.uint8(255), .float32(-9.75), .float64(42.125)])
+        ]
+
+        let output = DataOutputStream()
+        let writer = PLYWriter(output)
+        try writer.write(header)
+        try writer.write(elements)
+        try writer.close()
+
+        let input = InputStream(data: output.data)
+        let reader = PLYReader(input)
+        let storage = ContentStorage()
+        reader.read(to: storage)
+
+        XCTAssertTrue(storage.didFinish)
+        XCTAssertFalse(storage.didFail)
+        XCTAssertEqual(storage.elements.count, 1)
+        XCTAssertEqual(storage.elements[0].count, 2)
+        XCTAssertTrue(storage.elements[0][0].properties[0] ~= .uint8(7))
+        XCTAssertTrue(storage.elements[0][0].properties[1] ~= .float32(1.25))
+        XCTAssertTrue(storage.elements[0][0].properties[2] ~= .float64(-3.5))
+        XCTAssertTrue(storage.elements[0][1].properties[0] ~= .uint8(255))
+        XCTAssertTrue(storage.elements[0][1].properties[1] ~= .float32(-9.75))
+        XCTAssertTrue(storage.elements[0][1].properties[2] ~= .float64(42.125))
+    }
+
+    func testZeroCountElementGroupAndCommentBeforeFormatAndTabs() {
+        let ply = """
+        ply
+        comment leading comment before format
+        format ascii 1.0
+        element empty 0
+        property float unused
+        element vertex 2
+        property float x
+        property uint id
+        end_header
+        1.5\t42
+        -2.25\t99
+        """
+        let reader = PLYReader(InputStream(data: Data(ply.utf8)))
+        let storage = ContentStorage()
+        reader.read(to: storage)
+
+        XCTAssertTrue(storage.didFinish)
+        XCTAssertFalse(storage.didFail)
+        XCTAssertEqual(storage.header?.comments, ["leading comment before format"])
+        XCTAssertEqual(storage.elements.count, 2)
+        XCTAssertEqual(storage.elements[0].count, 0)
+        XCTAssertEqual(storage.elements[1].count, 2)
+        XCTAssertTrue(storage.elements[1][0].properties[0] ~= .float32(1.5))
+        XCTAssertTrue(storage.elements[1][0].properties[1] ~= .uint32(42))
+        XCTAssertTrue(storage.elements[1][1].properties[0] ~= .float32(-2.25))
+        XCTAssertTrue(storage.elements[1][1].properties[1] ~= .uint32(99))
+    }
+
+    func testNegativeUnsignedASCIIPropertyFails() {
+        let ply = """
+        ply
+        format ascii 1.0
+        element vertex 1
+        property uint id
+        end_header
+        -1
+        """
+        let reader = PLYReader(InputStream(data: Data(ply.utf8)))
+        let storage = ContentStorage()
+        reader.read(to: storage)
+
+        XCTAssertTrue(storage.didFail)
+        XCTAssertFalse(storage.didFinish)
+    }
+
     func testNegativeListCountFailsInsteadOfTrapping() {
         let header = "ply\nformat binary_little_endian 1.0\nelement face 1\nproperty list char float x\nend_header\n"
         for body in [Data([0xFF]), Data([0x80, 0, 0, 0, 0])] {

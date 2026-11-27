@@ -109,7 +109,7 @@ where Self: DataConvertible, Self: EndianConvertible {
 
     static func append<D: MutableDataProtocol>(_ values: [Self], to data: inout D, bigEndian: Bool) {
         if bigEndian == DataConvertibleConstants.isBigEndian {
-            withUnsafeBytes(of: values) {
+            values.withUnsafeBytes {
                 data.append(contentsOf: $0)
             }
         } else {
@@ -214,7 +214,7 @@ where Self: DataConvertible, Self: BitPatternConvertible, Self.BitPattern: ZeroP
     
     static func append<D: MutableDataProtocol>(_ values: [Self], to data: inout D, bigEndian: Bool) {
         if bigEndian == DataConvertibleConstants.isBigEndian {
-            withUnsafeBytes(of: values) {
+            values.withUnsafeBytes {
                 data.append(contentsOf: $0)
             }
         } else {

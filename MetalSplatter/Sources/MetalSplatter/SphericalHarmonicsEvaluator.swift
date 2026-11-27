@@ -146,12 +146,12 @@ public class SphericalHarmonicsEvaluator {
         viewDirection: SIMD3<Float>,
         commandBuffer: MTLCommandBuffer
     ) -> MTLBuffer? {
-        if paletteSize > 0 {
-            // Palette uses half-precision storage (half3 = 8 bytes stride per coefficient)
-            let coeffCount = (shPalette.length / MemoryLayout<SIMD3<Float16>>.stride) / max(paletteSize, 1)
-            guard Self.validateLayout(degree: degree, coefficientCount: coeffCount) else {
-                return nil
-            }
+        guard paletteSize > 0 else { return nil }
+
+        // Palette uses half-precision storage (half3 = 8 bytes stride per coefficient)
+        let coeffCount = (shPalette.length / MemoryLayout<SIMD3<Float16>>.stride) / paletteSize
+        guard Self.validateLayout(degree: degree, coefficientCount: coeffCount) else {
+            return nil
         }
 
         // Calculate buffer size for output
@@ -161,20 +161,15 @@ public class SphericalHarmonicsEvaluator {
         }
         outputBuffer.label = "SH Evaluated Colors"
 
-        // Create parameters
+        let dirLenSq = simd_length_squared(viewDirection)
+        let safeDir = (dirLenSq > 1e-12 && dirLenSq.isFinite) ? simd_normalize(viewDirection) : SIMD3<Float>(0, 0, -1)
+
+        // Create parameters (bound via setBytes to avoid per-call MTLBuffer allocation)
         var params = SHEvaluateParams(
-            viewDirection: normalize(viewDirection),
+            viewDirection: safeDir,
             paletteSize: UInt32(paletteSize),
             degree: UInt32(degree)
         )
-
-        guard let paramsBuffer = device.makeBuffer(
-            bytes: &params,
-            length: MemoryLayout<SHEvaluateParams>.stride,
-            options: .storageModeShared
-        ) else {
-            return nil
-        }
 
         // Encode compute command
         guard let computeEncoder = commandBuffer.makeComputeCommandEncoder() else {
@@ -182,7 +177,6 @@ public class SphericalHarmonicsEvaluator {
         }
 
         // Use specialized pipeline if available (function constants for compile-time optimization)
-        // Falls back to legacy pipeline with runtime branching if specialized version unavailable
         let pipeline: MTLComputePipelineState
         if let specializedPipeline = specializedPipeline(for: degree) {
             pipeline = specializedPipeline
@@ -195,7 +189,7 @@ public class SphericalHarmonicsEvaluator {
         computeEncoder.setComputePipelineState(pipeline)
         computeEncoder.setBuffer(shPalette, offset: 0, index: 0)
         computeEncoder.setBuffer(outputBuffer, offset: 0, index: 1)
-        computeEncoder.setBuffer(paramsBuffer, offset: 0, index: 2)
+        computeEncoder.setBytes(&params, length: MemoryLayout<SHEvaluateParams>.stride, index: 2)
 
         // Calculate thread groups
         let threadsPerThreadgroup = MTLSize(width: 256, height: 1, depth: 1)
@@ -257,21 +251,17 @@ public class SphericalHarmonicsEvaluator {
         texture.label = "SH Evaluated Texture"
 
         let paletteSize = textureSize.width * textureSize.height
+        guard paletteSize > 0 else { return nil }
 
-        // Create parameters
+        let dirLenSq = simd_length_squared(viewDirection)
+        let safeDir = (dirLenSq > 1e-12 && dirLenSq.isFinite) ? simd_normalize(viewDirection) : SIMD3<Float>(0, 0, -1)
+
+        // Create parameters (bound via setBytes to avoid per-call MTLBuffer allocation)
         var params = SHEvaluateParams(
-            viewDirection: normalize(viewDirection),
+            viewDirection: safeDir,
             paletteSize: UInt32(paletteSize),
             degree: UInt32(degree)
         )
-
-        guard let paramsBuffer = device.makeBuffer(
-            bytes: &params,
-            length: MemoryLayout<SHEvaluateParams>.stride,
-            options: .storageModeShared
-        ) else {
-            return nil
-        }
 
         // Encode compute command
         guard let computeEncoder = commandBuffer.makeComputeCommandEncoder() else {
@@ -284,7 +274,7 @@ public class SphericalHarmonicsEvaluator {
         computeEncoder.setComputePipelineState(pipeline)
         computeEncoder.setBuffer(shPalette, offset: 0, index: 0)
         computeEncoder.setTexture(texture, index: 0)
-        computeEncoder.setBuffer(paramsBuffer, offset: 0, index: 2)
+        computeEncoder.setBytes(&params, length: MemoryLayout<SHEvaluateParams>.stride, index: 2)
 
         // Calculate thread groups
         let threadsPerThreadgroup = MTLSize(width: 16, height: 16, depth: 1)

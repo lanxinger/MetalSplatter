@@ -16,30 +16,32 @@ enum FloatConversion {
      * Uses software implementation for cross-platform compatibility
      */
     static func float16ToFloat32(_ half: UInt16) -> Float {
-        // Software implementation for cross-platform compatibility
-        let sign = (half & 0x8000) != 0
-        let exponent = Int((half & 0x7C00) >> 10)
-        let mantissa = Int(half & 0x03FF)
-        
-        let signMul: Float = sign ? -1.0 : 1.0
-        
-        if exponent == 0 {
-            // Zero or denormalized
-            if mantissa == 0 {
-                return 0.0 * signMul
+        #if arch(arm64)
+        return Float(Float16(bitPattern: half))
+        #else
+        let sign = UInt32(half & 0x8000) << 16
+        let exp = Int((half & 0x7C00) >> 10)
+        let mant = UInt32(half & 0x03FF)
+        if exp == 0 {
+            if mant == 0 {
+                return Float(bitPattern: sign)
             }
-            
-            // Denormalized
-            return signMul * pow(2.0, -14.0) * (Float(mantissa) / 1024.0)
+            var m = mant
+            var e = Int32(-14)
+            while (m & 0x0400) == 0 {
+                m <<= 1
+                e -= 1
+            }
+            m &= 0x03FF
+            let fExp = UInt32(e + 127) << 23
+            return Float(bitPattern: sign | fExp | (m << 13))
+        } else if exp == 31 {
+            return Float(bitPattern: sign | 0x7F80_0000 | (mant << 13))
+        } else {
+            let fExp = UInt32(exp - 15 + 127) << 23
+            return Float(bitPattern: sign | fExp | (mant << 13))
         }
-        
-        if exponent == 31 {
-            // Infinity or NaN
-            return mantissa != 0 ? Float.nan : Float.infinity * signMul
-        }
-        
-        // Normalized
-        return signMul * pow(2.0, Float(exponent - 15)) * (1.0 + Float(mantissa) / 1024.0)
+        #endif
     }
     
     /**

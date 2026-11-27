@@ -85,26 +85,25 @@ inline void decomposeCovariance(float3 cov2D, thread float2 &v1, thread float2 &
     float a = cov2D.x;
     float b = cov2D.y;
     float d = cov2D.z;
-    float det = a * d - b * b;
-    float trace = a + d;
-    
-    float mean = 0.5f * trace;
-    float dist = max(0.1f, sqrt(mean * mean - det));
-    
-    float lambda1 = mean + dist;
-    float lambda2 = mean - dist;
-    
+    float mean = 0.5f * (a + d);
+    float halfDiff = 0.5f * (a - d);
+    float dist = fast::sqrt(halfDiff * halfDiff + b * b);
+
+    float lambda1 = max(0.0f, mean + dist);
+    float lambda2 = max(0.0f, mean - dist);
+
     float2 eigenvector1;
     if (b == 0.0f) {
-        eigenvector1 = (a > d) ? float2(1, 0) : float2(0, 1);
+        eigenvector1 = (a >= d) ? float2(1.0f, 0.0f) : float2(0.0f, 1.0f);
     } else {
         float2 unnormalized = float2(b, d - lambda2);
-        eigenvector1 = normalize(unnormalized);
+        float lenSq = dot(unnormalized, unnormalized);
+        eigenvector1 = (lenSq > 1e-24f) ? (unnormalized * fast::rsqrt(lenSq)) : float2(1.0f, 0.0f);
     }
-    
+
     float2 eigenvector2 = float2(eigenvector1.y, -eigenvector1.x);
-    v1 = eigenvector1 * sqrt(lambda1);
-    v2 = eigenvector2 * sqrt(lambda2);
+    v1 = eigenvector1 * fast::sqrt(lambda1);
+    v2 = eigenvector2 * fast::sqrt(lambda2);
 }
 
 // -----------------------------------------------------------------------------
@@ -128,7 +127,7 @@ inline void decomposeCovariance(float3 cov2D, thread float2 &v1, thread float2 &
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void batchPrecomputeSplats(
     uint index [[thread_position_in_grid]],
-    constant Splat* inputSplats [[buffer(0)]],
+    const device Splat* inputSplats [[buffer(0)]],
     device PrecomputedSplat* outputSplats [[buffer(1)]],
     constant Uniforms& uniforms [[buffer(2)]],
     constant uint& splatCount [[buffer(3)]]
@@ -195,21 +194,16 @@ kernel void batchPrecomputeSplats(
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void batchTransformPositionsSIMD(
     uint index [[thread_position_in_grid]],
-    constant Splat* inputSplats [[buffer(0)]],
+    uint gridSize [[threads_per_grid]],
+    const device Splat* inputSplats [[buffer(0)]],
     device float4* viewPositions [[buffer(1)]],
     device float4* clipPositions [[buffer(2)]],
     device float* depths [[buffer(3)]],
     constant Uniforms& uniforms [[buffer(4)]],
     constant uint& splatCount [[buffer(5)]]
 ) {
-    // Each thread processes 4 splats for better memory bandwidth utilization
-    uint baseIndex = index * 4;
-    
-    #pragma unroll
-    for (uint i = 0; i < 4; i++) {
-        uint splatIndex = baseIndex + i;
-        if (splatIndex >= splatCount) break;
-        
+    // Grid-stride loop ensures coalesced global memory access across consecutive SIMD lanes
+    for (uint splatIndex = index; splatIndex < splatCount; splatIndex += gridSize) {
         float3 worldPos = float3(inputSplats[splatIndex].position);
         float4 viewPos = uniforms.viewMatrix * float4(worldPos, 1.0f);
         float4 clipPos = uniforms.projectionMatrix * viewPos;
@@ -277,7 +271,7 @@ kernel void batchComputeCovarianceSIMD(
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void countVisibleSplats(
     uint index [[thread_position_in_grid]],
-    constant PrecomputedSplat* precomputed [[buffer(0)]],
+    const device PrecomputedSplat* precomputed [[buffer(0)]],
     device atomic_uint* visibleCount [[buffer(1)]],
     device uint* visibleIndices [[buffer(2)]],
     constant uint& splatCount [[buffer(3)]]
@@ -290,7 +284,9 @@ kernel void countVisibleSplats(
     // Each visible thread claims a slot via atomic add
     if (isVisible) {
         uint slot = atomic_fetch_add_explicit(visibleCount, 1, memory_order_relaxed);
-        visibleIndices[slot] = index;
+        if (slot < splatCount) {
+            visibleIndices[slot] = index;
+        }
     }
 }
 

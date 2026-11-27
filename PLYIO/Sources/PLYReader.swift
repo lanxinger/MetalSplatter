@@ -120,8 +120,12 @@ public class PLYReader {
                 return
             case 0:
                 switch phase {
-                case .unstarted, .header:
-                    break
+                case .unstarted:
+                    delegate.didFailReading(withError: Error.unexpectedEndOfFile)
+                    return
+                case .header:
+                    delegate.didFailReading(withError: Error.headerEndMissing)
+                    return
                 case .body:
                     // Reprocess the remaining data, now with isEOF = true, since that might mean a successful completion (e.g. ASCII data missing a final EOL)
                     do {
@@ -179,6 +183,11 @@ public class PLYReader {
                             self.header = header
                             phase = .body
                             delegate.didStartReading(withHeader: header)
+                            advancePastEmptyElementGroups()
+                            if isComplete {
+                                delegate.didFinishReading()
+                                return
+                            }
                         } catch {
                             delegate.didFailReading(withError: error)
                             return
@@ -188,7 +197,7 @@ public class PLYReader {
                     if bufferIndex == 0 {
                         body.append(buffer, count: bytesRead)
                     } else if bufferIndex < bytesRead {
-                        body.append(Data(bytes: buffer, count: bytesRead)[bufferIndex..<bytesRead])
+                        body.append(buffer + bufferIndex, count: bytesRead - bufferIndex)
                     }
                     bufferIndex = bytesRead
                     do {
@@ -230,6 +239,14 @@ public class PLYReader {
         return currentElementGroup == header.elements.count
     }
 
+    private func advancePastEmptyElementGroups() {
+        guard let header else { return }
+        while !isComplete && currentElementCountInGroup == header.elements[currentElementGroup].count {
+            currentElementGroup += 1
+            currentElementCountInGroup = 0
+        }
+    }
+
     // Maybe remove already-processed bytes from body, to reclaim memory
     private func reclaimBodyIfNeeded() {
         // Amortized O(1) reclamation strategy:
@@ -259,13 +276,19 @@ public class PLYReader {
 
         switch header.format {
         case .ascii:
-            try body[bodyOffset...].withUnsafeMutableBytes { (bodyUnsafeRawBufferPointer: UnsafeMutableRawBufferPointer) in
-                guard let bodyUnsafeBytePointer = bodyUnsafeRawBufferPointer.bindMemory(to: UInt8.self).baseAddress else {
+            let startOffset = bodyOffset
+            let totalBodyCount = body.count
+            guard startOffset < totalBodyCount else { return }
+            var consumedBytes = 0
+            defer { bodyOffset += consumedBytes }
+            try body.withUnsafeMutableBytes { (bodyUnsafeRawBufferPointer: UnsafeMutableRawBufferPointer) in
+                guard let baseBytePointer = bodyUnsafeRawBufferPointer.bindMemory(to: UInt8.self).baseAddress else {
                     // Empty buffer - nothing to process
                     return
                 }
+                let bodyUnsafeBytePointer = baseBytePointer + startOffset
                 var bodyUnsafeBytePointerOffset = 0
-                let bodyUnsafeBytePointerCount = bodyUnsafeRawBufferPointer.count
+                let bodyUnsafeBytePointerCount = totalBodyCount - startOffset
                 while !isComplete {
                     let elementHeader = header.elements[self.currentElementGroup]
 
@@ -289,7 +312,7 @@ public class PLYReader {
                         return
                     }
 
-                    bodyOffset += (bodyUnsafeBytePointerOffset - lineStart)
+                    consumedBytes += (bodyUnsafeBytePointerOffset - lineStart)
 
                     if lineLength == 0 {
                         continue
@@ -299,22 +322,26 @@ public class PLYReader {
                                                     fromMutable: bodyUnsafeBytePointer,
                                                     at: lineStart,
                                                     bodySize: lineLength,
-                                                    elementIndex: currentElementGroup)
+                                                    elementIndex: currentElementCountInGroup)
 
                     delegate.didRead(element: reusableElement, typeIndex: self.currentElementGroup, withHeader: elementHeader)
                     currentElementCountInGroup += 1
-                    while !isComplete && currentElementCountInGroup == header.elements[currentElementGroup].count {
-                        currentElementGroup += 1
-                        currentElementCountInGroup = 0
-                    }
+                    advancePastEmptyElementGroups()
                 }
             }
         case .binaryBigEndian, .binaryLittleEndian:
-            try body[bodyOffset...].withUnsafeBytes { (bodyUnsafeRawBufferPointer: UnsafeRawBufferPointer) in
-                guard let bodyUnsafeRawPointer = bodyUnsafeRawBufferPointer.baseAddress else {
+            let startOffset = bodyOffset
+            let totalBodyCount = body.count
+            guard startOffset < totalBodyCount else { return }
+            var consumedBytes = 0
+            defer { bodyOffset += consumedBytes }
+            try body.withUnsafeBytes { (bodyUnsafeRawBufferPointer: UnsafeRawBufferPointer) in
+                guard let baseRawPointer = bodyUnsafeRawBufferPointer.baseAddress else {
                     // Empty buffer - nothing to process
                     return
                 }
+                let bodyUnsafeRawPointer = baseRawPointer + startOffset
+                let availableCount = totalBodyCount - startOffset
                 var bodyUnsafeRawPointerOffset = 0
                 while !isComplete {
                     let elementHeader = header.elements[self.currentElementGroup]
@@ -322,7 +349,7 @@ public class PLYReader {
                     guard let bytesConsumed = try reusableElement.tryDecodeBinary(type: elementHeader,
                                                                                   from: bodyUnsafeRawPointer,
                                                                                   at: bodyUnsafeRawPointerOffset,
-                                                                                  bodySize: bodyUnsafeRawBufferPointer.count - bodyUnsafeRawPointerOffset,
+                                                                                  bodySize: availableCount - bodyUnsafeRawPointerOffset,
                                                                                   bigEndian: header.format == .binaryBigEndian) else {
                         // Insufficient data available
                         return
@@ -331,15 +358,12 @@ public class PLYReader {
                         // Zero-byte element would cause infinite loop - treat as corrupted file
                         throw Error.internalConsistency
                     }
-                    bodyOffset += bytesConsumed
+                    consumedBytes += bytesConsumed
                     bodyUnsafeRawPointerOffset += bytesConsumed
 
                     delegate.didRead(element: reusableElement, typeIndex: currentElementGroup, withHeader: elementHeader)
                     currentElementCountInGroup += 1
-                    while !isComplete && currentElementCountInGroup == header.elements[currentElementGroup].count {
-                        currentElementGroup += 1
-                        currentElementCountInGroup = 0
-                    }
+                    advancePastEmptyElementGroups()
                 }
             }
         }

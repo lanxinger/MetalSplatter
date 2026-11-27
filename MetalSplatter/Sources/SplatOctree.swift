@@ -140,11 +140,11 @@ public class SplatOctree {
         // Recurse to children if this node has them and we need more detail
         if let childIDs = node.childIDs, !childIDs.isEmpty {
             // Only traverse children if we need finer detail
-            // screenError < minScreenSpaceError means we're close enough to need more detail
+            // Higher screenError means the node is closer / larger on screen and needs finer detail
             // selectedLOD < node's finest LOD means the selected LOD requires finer detail than this node can provide
             let selectedLOD = nodeState[nodeID]?.selectedLOD ?? 0
             let nodeFinestLOD = node.lodLevels.first?.level ?? 0
-            let needsChildren = screenError < minScreenSpaceError || selectedLOD < nodeFinestLOD
+            let needsChildren = screenError > minScreenSpaceError || selectedLOD < nodeFinestLOD
 
             if needsChildren {
                 for childID in childIDs {

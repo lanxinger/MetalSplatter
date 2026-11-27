@@ -1972,6 +1972,86 @@ final class SOGSTextureCacheTests: XCTestCase {
         // Clear should work without deadlock
         cache.clearCache()
     }
+
+    func testValidatorHandlesEmptyPointsAndHighErrorRate() throws {
+        // Empty input should not divide by zero
+        try SplatDataValidator.validatePoints([])
+
+        // >1000 invalid points must fail validation (error rate 100% > 5%, not capped at 50/1000)
+        let badPoint = SplatScenePoint(
+            position: SIMD3<Float>(.nan, 0, 0),
+            color: .linearFloat(SIMD3<Float>(0.5, 0.5, 0.5)),
+            opacity: .linearFloat(1.0),
+            scale: .linearFloat(SIMD3<Float>(1, 1, 1)),
+            rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        )
+        let manyBadPoints = Array(repeating: badPoint, count: 1200)
+        XCTAssertThrowsError(try SplatDataValidator.validatePoints(manyBadPoints))
+    }
+
+    func testSPZDegree4CoordinateFlipSign() {
+        let converter = CoordinateConverter.converter(from: .rub, to: .rdf)
+        // Band 4 m=+4 (index 23) transforms as (x^4 - 6 x^2 y^2 + y^4) which is invariant under y->-y, z->-z
+        XCTAssertEqual(converter.flipSh[23], 1.0)
+    }
+
+    func testEmptySphericalHarmonicColorDoesNotCrash() {
+        let emptySH = SplatScenePoint.Color.sphericalHarmonic([])
+        XCTAssertEqual(emptySH.asLinearFloat, SIMD3<Float>(repeating: 0.5))
+        XCTAssertEqual(emptySH.asLinearFloat256, SIMD3<Float>(repeating: 128.0))
+        XCTAssertEqual(emptySH.asLinearUInt8, SIMD3<UInt8>(repeating: 128))
+    }
+
+    func testMultiBatchWritersAppendInsteadOfOverwrite() throws {
+        let p1 = SplatScenePoint(
+            position: SIMD3<Float>(0.1, 0.2, 0.3),
+            color: .linearFloat(SIMD3<Float>(0.8, 0.2, 0.1)),
+            opacity: .linearFloat(0.9),
+            scale: .exponent(SIMD3<Float>(-2, -2, -2)),
+            rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        )
+        let p2 = SplatScenePoint(
+            position: SIMD3<Float>(-0.4, 0.5, -0.6),
+            color: .linearFloat(SIMD3<Float>(0.1, 0.7, 0.9)),
+            opacity: .linearFloat(0.75),
+            scale: .exponent(SIMD3<Float>(-1.5, -1.5, -1.5)),
+            rotation: simd_quatf(angle: 0.5, axis: SIMD3<Float>(0, 1, 0))
+        )
+
+        let tmpDir = FileManager.default.temporaryDirectory
+        let spzURL = tmpDir.appendingPathComponent("\(UUID().uuidString).spz")
+        let glbURL = tmpDir.appendingPathComponent("\(UUID().uuidString).glb")
+        let sogURL = tmpDir.appendingPathComponent("\(UUID().uuidString).sog")
+        defer {
+            try? FileManager.default.removeItem(at: spzURL)
+            try? FileManager.default.removeItem(at: glbURL)
+            try? FileManager.default.removeItem(at: sogURL)
+        }
+
+        let spzWriter = SPZSceneWriter()
+        spzWriter.setOutputURL(spzURL)
+        try spzWriter.write([p1])
+        try spzWriter.write([p2])
+        try spzWriter.close()
+        let spzRead = try SPZSceneReader(contentsOf: spzURL).readScene()
+        XCTAssertEqual(spzRead.count, 2)
+
+        let glbWriter = GltfGaussianSplatSceneWriter()
+        glbWriter.setOutputURL(glbURL)
+        try glbWriter.write([p1])
+        try glbWriter.write([p2])
+        try glbWriter.close()
+        let glbRead = try GltfGaussianSplatSceneReader(glbURL).readScene()
+        XCTAssertEqual(glbRead.count, 2)
+
+        let sogWriter = SOGSV2SceneWriter()
+        sogWriter.setOutputURL(sogURL)
+        try sogWriter.write([p1])
+        try sogWriter.write([p2])
+        try sogWriter.close()
+        let sogRead = try SplatSOGSSceneReaderV2(sogURL).readScene()
+        XCTAssertEqual(sogRead.count, 2)
+    }
 }
 
 private func makeGLB(json: String, bin: Data) -> Data {

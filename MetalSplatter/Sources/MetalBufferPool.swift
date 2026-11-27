@@ -171,8 +171,6 @@ public class MetalBufferPool<T>: @unchecked Sendable {
             NotificationCenter.default.removeObserver(observer)
         }
         #endif
-
-        clearAll()
     }
     
     // MARK: - Pool Management
@@ -254,6 +252,7 @@ public class MetalBufferPool<T>: @unchecked Sendable {
             self.availableBuffers.append(pooledBuffer)
             self.log.debug("Returned buffer to pool, pool size: \(self.availableBuffers.count)")
         } else {
+            removeBufferResidency(buffer)
             self.log.debug("Buffer not added to pool (pool full or not suitable)")
         }
 
@@ -303,12 +302,17 @@ public class MetalBufferPool<T>: @unchecked Sendable {
     }
     
     private func trimExpiredBuffers() {
+        var removed: [MetalBuffer<T>] = []
         availableBuffers.removeAll { pooledBuffer in
             let expired = pooledBuffer.age > configuration.maxBufferAge
             if expired {
+                removed.append(pooledBuffer.buffer)
                 log.debug("Removed expired buffer from pool")
             }
             return expired
+        }
+        for buffer in removed {
+            removeBufferResidency(buffer)
         }
     }
     
@@ -322,7 +326,7 @@ public class MetalBufferPool<T>: @unchecked Sendable {
         
         memoryPressureSource?.setEventHandler { [weak self] in
             guard let self = self else { return }
-            let event = self.memoryPressureSource?.mask ?? []
+            let event = self.memoryPressureSource?.data ?? []
             
             if event.contains(.critical) {
                 self.handleMemoryPressure(.critical)
@@ -485,6 +489,17 @@ public class MetalBufferPool<T>: @unchecked Sendable {
                 }
                 residencySet.requestResidency()
                 log.debug("Metal 4.0: Tracking buffer residency for capacity \(buffer.capacity)")
+            }
+        }
+    }
+
+    private func removeBufferResidency(_ buffer: MetalBuffer<T>) {
+        if #available(iOS 26.0, macOS 26.0, tvOS 26.0, visionOS 26.0, *) {
+            if let residencySet = residencySet as? MTLResidencySet, configuration.useResidencyTracking {
+                if residencySet.containsAllocation(buffer.buffer) {
+                    residencySet.removeAllocation(buffer.buffer)
+                    residencySet.commit()
+                }
             }
         }
     }

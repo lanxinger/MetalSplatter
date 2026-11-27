@@ -425,14 +425,11 @@ public struct SOGSIteratorV2 {
         
         // Create base SH coefficients
         let colorTriplet = SIMD3<Float>(colorR, colorG, colorB)
-        let sh0Coeffs = [colorTriplet]
         
         // Handle spherical harmonics if available
         let color: SplatScenePoint.Color
         if data.hasSphericalHarmonics {
-            let additionalSH = readSphericalHarmonics(x: x, y: y)
-            var allCoeffs = sh0Coeffs
-            allCoeffs.append(contentsOf: additionalSH)
+            let allCoeffs = readSphericalHarmonics(x: x, y: y, dc: colorTriplet)
             color = .sphericalHarmonic(allCoeffs)
         } else {
             // Convert DC coefficients to linear color
@@ -446,10 +443,10 @@ public struct SOGSIteratorV2 {
         return (color, .linearFloat(opacityValue))
     }
     
-    private func readSphericalHarmonics(x: Int, y: Int) -> [SIMD3<Float>] {
+    private func readSphericalHarmonics(x: Int, y: Int, dc: SIMD3<Float>) -> [SIMD3<Float>] {
         guard let sh_centroids = data.sh_centroids,
               let sh_labels = data.sh_labels else {
-            return []
+            return [dc]
         }
 
         // Extract palette index from labels texture (uint16 little-endian in RG)
@@ -459,16 +456,16 @@ public struct SOGSIteratorV2 {
         guard let coefficientsPerEntry = Self.shNCoefficientsPerEntry(centroidsWidth: sh_centroids.width,
                                                                        bandsHint: shNCoefficientCountHint),
               sh_centroids.height > 0 else {
-            return []
+            return [dc]
         }
 
         // Derive palette count: prefer metadata when valid, otherwise fall back to texture size
         let inferredPaletteCount = sh_centroids.width * sh_centroids.height / coefficientsPerEntry
         let paletteCountHint = shNPaletteCountHint ?? 0
         let paletteCount = paletteCountHint > 0 ? min(paletteCountHint, inferredPaletteCount) : inferredPaletteCount
-        guard paletteCount > 0 else { return [] }
+        guard paletteCount > 0 else { return [dc] }
         guard paletteIndex >= 0 && paletteIndex < paletteCount else {
-            return []
+            return [dc]
         }
 
         // Entries are stored back to back in row-major order, `coefficientsPerEntry` pixels each.
@@ -476,7 +473,8 @@ public struct SOGSIteratorV2 {
         let firstPixel = paletteIndex * coefficientsPerEntry
 
         var shCoeffs: [SIMD3<Float>] = []
-        shCoeffs.reserveCapacity(coefficientsPerEntry)
+        shCoeffs.reserveCapacity(1 + coefficientsPerEntry)
+        shCoeffs.append(dc)
 
         for i in 0..<coefficientsPerEntry {
             let pixel = firstPixel + i
@@ -522,11 +520,14 @@ public struct SOGSIteratorV2 {
         return shCoeffs
     }
     
-    /// Pixels per SH palette entry: the texture layout for splat-transform's 64-entry rows,
-    /// else the `bands` hint (gsbox writes 96-pixel rows for degree 1).
+    /// Pixels per SH palette entry: the texture layout for splat-transform's 64-entry rows
+    /// (valid SH band counts 3, 8, 15, or 24), else the `bands` hint (gsbox writes narrower rows).
     static func shNCoefficientsPerEntry(centroidsWidth: Int, bandsHint: Int?) -> Int? {
         if centroidsWidth > 0, centroidsWidth % 64 == 0 {
-            return centroidsWidth / 64
+            let inferred = centroidsWidth / 64
+            if inferred == 3 || inferred == 8 || inferred == 15 || inferred == 24 {
+                return inferred
+            }
         }
         guard let bandsHint, bandsHint > 0 else { return nil }
         return bandsHint

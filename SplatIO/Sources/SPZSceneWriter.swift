@@ -23,7 +23,7 @@ public class SPZSceneWriter: SplatSceneWriter {
                 outputVersion: UInt32 = 4) {
         self.useFloat16 = useFloat16
         self.antialiased = antialiased
-        self.fractionalBits = fractionalBits
+        self.fractionalBits = min(max(fractionalBits, 0), 24)
         self.compress = compress
         self.outputVersion = min(max(outputVersion, 1), PackedGaussiansHeader.version)
     }
@@ -34,8 +34,12 @@ public class SPZSceneWriter: SplatSceneWriter {
         // Validate points before storing
         try SplatDataValidator.validatePoints(points)
         
-        // Store points for later writing when close() is called
-        self.points = points
+        // Append points for later writing when close() is called
+        if self.points == nil {
+            self.points = points
+        } else {
+            self.points?.append(contentsOf: points)
+        }
     }
     
     public func close() throws {
@@ -106,10 +110,8 @@ public class SPZSceneWriter: SplatSceneWriter {
     }
     
     private func packPoint(_ point: SplatScenePoint, into packed: inout PackedGaussians, at index: Int, useFloat16Positions: Bool) {
-        let normalizedPoint = point.linearNormalized
-        
         // Pack position
-        let position = normalizedPoint.position
+        let position = point.position
         if useFloat16Positions {
             let baseIdx = index * 6
             for j in 0..<3 {
@@ -119,7 +121,7 @@ public class SPZSceneWriter: SplatSceneWriter {
             }
         } else {
             let baseIdx = index * 9
-            let scale = Float(1 << fractionalBits)
+            let scale = Float(sign: .plus, exponent: fractionalBits, significand: 1)
             for j in 0..<3 {
                 // 24-bit signed fixed point
                 let fixed: Int32 = (position[j] * scale).quantized(clampedTo: -0x80_0000...0x7F_FFFF)
@@ -129,8 +131,8 @@ public class SPZSceneWriter: SplatSceneWriter {
             }
         }
         
-        // Pack scale (convert from linear to exponent)
-        let scale = normalizedPoint.scale.asExponent
+        // Pack scale directly in log-scale space
+        let scale = point.scale.asExponent
         let scaleBaseIdx = index * 3
         for j in 0..<3 {
             // Scale from [-10, 6] to [0, 255]
@@ -138,18 +140,20 @@ public class SPZSceneWriter: SplatSceneWriter {
         }
         
         // Pack rotation using C++ reference algorithm (load-spz.cc:251-263)
-        let rotation = normalizedPoint.rotation
+        let rotLen = simd_length(point.rotation.vector)
+        let rotation = (rotLen.isFinite && rotLen > 0) ? point.rotation.normalized : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         if packed.usesQuaternionSmallestThree {
             let rotationBaseIdx = index * 4
-            let encoded = packQuaternionSmallestThree(rotation)
-            for component in 0..<4 {
-                packed.rotations[rotationBaseIdx + component] = encoded[component]
-            }
+            let encoded = packQuaternionSmallestThreeUInt32(rotation)
+            packed.rotations[rotationBaseIdx + 0] = UInt8(truncatingIfNeeded: encoded)
+            packed.rotations[rotationBaseIdx + 1] = UInt8(truncatingIfNeeded: encoded >> 8)
+            packed.rotations[rotationBaseIdx + 2] = UInt8(truncatingIfNeeded: encoded >> 16)
+            packed.rotations[rotationBaseIdx + 3] = UInt8(truncatingIfNeeded: encoded >> 24)
         } else {
             let rotationBaseIdx = index * 3
 
             // C++ reference: normalize quaternion, make w positive, then store xyz
-            var q = rotation.normalized
+            var q = rotation
             if q.real < 0 {
                 q = simd_quatf(ix: -q.imag.x, iy: -q.imag.y, iz: -q.imag.z, r: -q.real)
             }
@@ -161,7 +165,7 @@ public class SPZSceneWriter: SplatSceneWriter {
         }
 
         // Pack alpha (opacity)
-        let alpha = normalizedPoint.opacity.asLinearFloat
+        let alpha = point.opacity.asLinearFloat
         packed.alphas[index] = (alpha * 255.0).quantized(clampedTo: 0...255)
 
         // Pack color as SPZ-encoded DC coefficient: byte = (sh0 * colorScale + 0.5) * 255,
@@ -199,8 +203,8 @@ public class SPZSceneWriter: SplatSceneWriter {
         let crc = computeCRC32(data)
         gzippedData.append(contentsOf: withUnsafeBytes(of: crc.littleEndian) { Data($0) })
         
-        // Original uncompressed size
-        let originalSize = UInt32(data.count)
+        // Original uncompressed size (modulo 2^32 per RFC 1952)
+        let originalSize = UInt32(truncatingIfNeeded: data.count)
         gzippedData.append(contentsOf: withUnsafeBytes(of: originalSize.littleEndian) { Data($0) })
         
         return gzippedData
@@ -211,46 +215,51 @@ public class SPZSceneWriter: SplatSceneWriter {
             guard let baseAddress = rawBuffer.baseAddress?.assumingMemoryBound(to: Bytef.self) else {
                 return 0
             }
-            return UInt32(truncatingIfNeeded: crc32(0, baseAddress, uInt(rawBuffer.count)))
+            var runningCRC: uLong = 0
+            var offset = 0
+            let chunkLimit = Int(uInt.max)
+            while offset < rawBuffer.count {
+                let chunk = min(rawBuffer.count - offset, chunkLimit)
+                runningCRC = crc32(runningCRC, baseAddress + offset, uInt(chunk))
+                offset += chunk
+            }
+            return UInt32(truncatingIfNeeded: runningCRC)
         }
     }
     
     private func float32ToFloat16(_ value: Float) -> UInt16 {
-        // Simplified float32 to float16 conversion
-        // In a real implementation, this would handle special values like NaN and Infinity
-        let sign = value < 0 ? 0x8000 : 0
+        #if arch(arm64)
+        return Float16(value).bitPattern
+        #else
+        if value.isNaN {
+            return 0x7E00
+        }
+        let sign: UInt16 = value.sign == .minus ? 0x8000 : 0
+        if value.isInfinite {
+            return sign | 0x7C00
+        }
         let absValue = abs(value)
-        
         if absValue < 6.1e-5 {
-            return UInt16(sign) // Too small, return signed zero
+            return sign
         }
-        
         if absValue > 65504.0 {
-            return UInt16(sign | 0x7C00) // Too large, return signed infinity
+            return sign | 0x7C00
         }
-        
-        // Calculate exponent and mantissa
         var exponent = Int(floor(log2(Double(absValue))))
         var mantissa = Int((Double(absValue) / pow(2.0, Double(exponent)) - 1.0) * 1024.0 + 0.5)
-        
         exponent += 15
-        
         if mantissa > 1023 {
             mantissa = 0
             exponent += 1
         }
-        
         if exponent > 31 {
-            return UInt16(sign | 0x7C00) // Overflow, return signed infinity
+            return sign | 0x7C00
         }
-        
         if exponent < 1 {
-            // Denormalized
             mantissa = Int(Double(absValue) * pow(2.0, 14.0) * 1024.0 + 0.5)
-            return UInt16(sign | mantissa)
+            return sign | UInt16(min(max(mantissa, 0), 1023))
         }
-        
-        // Normalized
-        return UInt16(sign | (exponent << 10) | mantissa)
+        return sign | UInt16((exponent << 10) | mantissa)
+        #endif
     }
 }

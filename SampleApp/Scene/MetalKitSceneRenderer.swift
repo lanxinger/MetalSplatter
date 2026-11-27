@@ -299,6 +299,7 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         modelRenderer = nil
         splatEditor = nil
 
+        do {
         switch model {
         case .gaussianSplat(let url):
             // Get cached model data
@@ -409,11 +410,20 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
                                                      maxViewCount: 1,
                                                      maxSimultaneousRenders: Constants.maxSimultaneousRenders)
             } catch {
+                if currentLoadID == loadID {
+                    self.model = nil
+                }
                 Self.log.error("Failed to create SampleBoxRenderer: \(error)")
                 return
             }
         case .none:
             break
+        }
+        } catch {
+            if currentLoadID == loadID {
+                self.model = nil
+            }
+            throw error
         }
     }
 
@@ -688,12 +698,17 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         return outputURL
     }
 
+    private func effectiveFovY() -> Float {
+        let safeZoom = max(zoom, 0.05)
+        return max(0.02, min(Float(Constants.fovy.radians) / safeZoom, .pi * 0.85))
+    }
+
     private func makeViewport(for renderSize: CGSize) -> ModelRendererViewportDescriptor {
         // Guard against zero height to prevent NaN/inf in projection matrix
         let safeAspectRatio: Float = renderSize.height > 0
             ? Float(renderSize.width / renderSize.height)
             : 1.0
-        let projectionMatrix = matrix_perspective_right_hand(fovyRadians: Float(Constants.fovy.radians) / zoom,
+        let projectionMatrix = matrix_perspective_right_hand(fovyRadians: effectiveFovY(),
                                                              aspectRatio: safeAspectRatio,
                                                              nearZ: 0.1,
                                                              farZ: 100.0)
@@ -798,7 +813,7 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         let viewSpace = viewport.viewMatrix * SIMD4<Float>(worldPoint.x, worldPoint.y, worldPoint.z, 1)
         let depth = max(abs(viewSpace.z), 0.1)
         let aspectRatio = Float(safeWidth / safeHeight)
-        let fovY = Float(Constants.fovy.radians) / zoom
+        let fovY = effectiveFovY()
         let visibleHeight = 2 * tan(fovY * 0.5) * depth
         let visibleWidth = visibleHeight * aspectRatio
 
@@ -806,8 +821,8 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         let dy = Float(screenDelta.y / safeHeight) * visibleHeight
 
         let inverseView = viewport.viewMatrix.inverse
-        let right = simd_normalize(SIMD3<Float>(inverseView.columns.0.x, inverseView.columns.0.y, inverseView.columns.0.z))
-        let up = simd_normalize(SIMD3<Float>(inverseView.columns.1.x, inverseView.columns.1.y, inverseView.columns.1.z))
+        let right = SIMD3<Float>(inverseView.columns.0.x, inverseView.columns.0.y, inverseView.columns.0.z)
+        let up = SIMD3<Float>(inverseView.columns.1.x, inverseView.columns.1.y, inverseView.columns.1.z)
         return (right * dx) - (up * dy)
     }
 
@@ -1159,11 +1174,14 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         let newInternalSize = CGSize(width: inputWidth, height: inputHeight)
         let newOutputSize = CGSize(width: outputWidth, height: outputHeight)
         
+        let expectedDepthFormat: MTLPixelFormat? = view.depthStencilPixelFormat == .invalid
+            ? nil
+            : view.depthStencilPixelFormat
         let needsTextureRebuild = internalColorTexture == nil
             || Int(internalRenderSize.width) != inputWidth
             || Int(internalRenderSize.height) != inputHeight
             || internalColorTexture?.pixelFormat != view.colorPixelFormat
-            || internalDepthTexture?.pixelFormat != view.depthStencilPixelFormat
+            || internalDepthTexture?.pixelFormat != expectedDepthFormat
         
         if needsTextureRebuild {
             let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: view.colorPixelFormat,
@@ -1608,7 +1626,15 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
         }
     }
     
+    private func cancelResetAnimationIfNeeded() {
+        if isAnimatingReset {
+            isAnimatingReset = false
+            animationStartTime = nil
+        }
+    }
+
     func setUserRotation(_ newRotation: Angle, vertical: Float) {
+        cancelResetAnimationIfNeeded()
         if !userIsInteracting {
             notifyInteractionBegan()
         }
@@ -1619,6 +1645,7 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     }
 
     func setUserZoom(_ newZoom: Float) {
+        cancelResetAnimationIfNeeded()
         if !userIsInteracting {
             notifyInteractionBegan()
         }
@@ -1628,6 +1655,7 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     }
 
     func setUserRollRotation(_ rollRotation: Float) {
+        cancelResetAnimationIfNeeded()
         if !userIsInteracting {
             notifyInteractionBegan()
         }
@@ -1637,6 +1665,7 @@ class MetalKitSceneRenderer: NSObject, MTKViewDelegate {
     }
 
     func setUserTranslation(_ translation: SIMD2<Float>) {
+        cancelResetAnimationIfNeeded()
         if !userIsInteracting {
             notifyInteractionBegan()
         }

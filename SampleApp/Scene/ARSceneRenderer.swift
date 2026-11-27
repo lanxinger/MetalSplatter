@@ -108,6 +108,7 @@ class ARSceneRenderer: NSObject, MTKViewDelegate {
         stopARSession()
         arSplatRenderer = nil
         
+        do {
         switch model {
         case .gaussianSplat(let url):
             Self.log.info("AR: Loading gaussian splat from \(url.lastPathComponent)")
@@ -167,6 +168,10 @@ class ARSceneRenderer: NSObject, MTKViewDelegate {
             Self.log.info("AR: No model specified")
             break
         }
+        } catch {
+            self.model = nil
+            throw error
+        }
     }
     
     func startARSession() {
@@ -213,7 +218,6 @@ class ARSceneRenderer: NSObject, MTKViewDelegate {
         }
         
         guard isARSessionActive else { 
-            Self.log.warning("AR session is not active")
             return 
         }
         
@@ -222,8 +226,12 @@ class ARSceneRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        let effectiveSize = (drawableSize.width > 0 && drawableSize.height > 0)
+            ? drawableSize
+            : CGSize(width: drawable.texture.width, height: drawable.texture.height)
+
         do {
-            try arSplatRenderer.render(to: drawable, viewportSize: drawableSize)
+            try arSplatRenderer.render(to: drawable, viewportSize: effectiveSize)
             // Removed excessive per-frame logging
         } catch {
             Self.log.error("Unable to render AR scene: \(error.localizedDescription)")

@@ -55,8 +55,13 @@ public class DotSplatSceneWriter: SplatSceneWriter {
                 bytesStored += DotSplatEncodedPoint(points[i]).store(to: buffer, at: bytesStored, bigEndian: false)
             }
 
-            if outputStream.write(buffer, maxLength: bytesStored) == -1 {
-                if let error = outputStream.streamError {
+            let bytePtr = buffer.assumingMemoryBound(to: UInt8.self)
+            var totalWritten = 0
+            while totalWritten < bytesStored {
+                let written = outputStream.write(bytePtr + totalWritten, maxLength: bytesStored - totalWritten)
+                if written > 0 {
+                    totalWritten += written
+                } else if let error = outputStream.streamError {
                     throw error
                 } else {
                     throw Error.unknownOutputStreamError

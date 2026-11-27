@@ -54,11 +54,14 @@ final class ModelCache {
 
         log.info("Loading new model: \(identifier)")
         let model = try await loadModel(identifier, securityScopedURL: securityScopedURL, hasSecurityScopedAccess: hasSecurityScopedAccess)
+        if let existing = cache.removeValue(forKey: identifier) {
+            releaseSecurityAccess(for: existing)
+        }
         cache[identifier] = model
 
-        // Clean old entries if cache is getting large
+        // Clean old/LRU entries if cache exceeds maximum size
         if cache.count > 3 {
-            cleanOldEntries()
+            cleanOldEntries(preserving: identifier)
         }
 
         return model
@@ -67,6 +70,15 @@ final class ModelCache {
     /// Load model from file
     /// File I/O is performed off the main actor to avoid blocking UI
     private func loadModel(_ identifier: ModelIdentifier, securityScopedURL: URL?, hasSecurityScopedAccess: Bool) async throws -> CachedModel {
+        defer {
+            // File contents are fully loaded into memory by readScene(), so release
+            // security-scoped resource access immediately on both success and failure.
+            if hasSecurityScopedAccess, let url = securityScopedURL {
+                url.stopAccessingSecurityScopedResource()
+                log.debug("Released security-scoped access after load for: \(url.lastPathComponent)")
+            }
+        }
+
         switch identifier {
         case .gaussianSplat(let url):
             // Perform file I/O and parsing off the main actor
@@ -82,17 +94,12 @@ final class ModelCache {
                 identifier: identifier,
                 points: points,
                 lastAccessed: Date(),
-                securityScopedURL: securityScopedURL,
-                hasSecurityScopedAccess: hasSecurityScopedAccess,
+                securityScopedURL: nil,
+                hasSecurityScopedAccess: false,
                 renderMode: renderMode
             )
 
         case .sampleBox:
-            // Create empty points for sample box
-            // Release any security-scoped access since we don't need it
-            if hasSecurityScopedAccess, let url = securityScopedURL {
-                url.stopAccessingSecurityScopedResource()
-            }
             return CachedModel(
                 identifier: identifier,
                 points: [],
@@ -103,18 +110,31 @@ final class ModelCache {
         }
     }
     
-    /// Clean old cache entries
-    private func cleanOldEntries() {
+    /// Clean old cache entries and enforce LRU size bound
+    private func cleanOldEntries(preserving newestKey: ModelIdentifier? = nil, maxEntries: Int = 3) {
         let cutoff = Date().addingTimeInterval(-300) // 5 minutes
         let oldKeys = cache.compactMap { key, model in
-            model.lastAccessed < cutoff ? key : nil
+            (key != newestKey && model.lastAccessed < cutoff) ? key : nil
         }
 
         for key in oldKeys {
             if let model = cache.removeValue(forKey: key) {
-                // Release security-scoped access when evicting from cache
                 releaseSecurityAccess(for: model)
                 log.info("Removed old cached model: \(key)")
+            }
+        }
+
+        if cache.count > maxEntries {
+            let lruKeys = cache
+                .filter { $0.key != newestKey }
+                .sorted { $0.value.lastAccessed < $1.value.lastAccessed }
+                .map(\.key)
+            let excessCount = cache.count - maxEntries
+            for key in lruKeys.prefix(excessCount) {
+                if let model = cache.removeValue(forKey: key) {
+                    releaseSecurityAccess(for: model)
+                    log.info("Evicted LRU cached model: \(key)")
+                }
             }
         }
     }

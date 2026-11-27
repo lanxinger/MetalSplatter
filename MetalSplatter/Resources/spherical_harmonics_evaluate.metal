@@ -84,13 +84,18 @@ inline float3 evaluateBand4(float3 d, device const T* c) {
     float3 result=0; for(uint i=0;i<9;++i)result+=b[i]*float3(c[i]); return result;
 }
 
+static inline float3 safeNormalizeDir(float3 dir) {
+    float lenSq = dot(dir, dir);
+    return lenSq > 1e-12f ? (dir * rsqrt(lenSq)) : float3(0.0f, 0.0f, -1.0f);
+}
+
 // ============================================================================
 // Half-precision SH evaluation using function constants (compile-time branching)
 // Reads half3 coefficients, computes in half precision — halves memory bandwidth.
 // Output is half4 for direct use in half-precision color pipelines.
 // ============================================================================
 half4 evaluateSHSpecializedHalf(float3 dir, device const half3* sh_coeffs) {
-    half3 d = half3(normalize(dir));
+    half3 d = half3(safeNormalizeDir(dir));
 
     // Band 0 (DC term) plus ambient offset
     half3 result = half3(0.5h) + SH_C0_H * sh_coeffs[0];
@@ -102,7 +107,7 @@ half4 evaluateSHSpecializedHalf(float3 dir, device const half3* sh_coeffs) {
         result -= SH_C1_H * d.x * sh_coeffs[3];
     }
 
-    // Band 2
+    // Band 2 & Band 3 share quadratic terms
     if (HAS_SH_BAND_2) {
         half xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
         half xy = d.x * d.y, yz = d.y * d.z, xz = d.x * d.z;
@@ -112,20 +117,16 @@ half4 evaluateSHSpecializedHalf(float3 dir, device const half3* sh_coeffs) {
         result += SH_C2_H[2] * (2.0h * zz - xx - yy) * sh_coeffs[6];
         result += SH_C2_H[3] * xz * sh_coeffs[7];
         result += SH_C2_H[4] * (xx - yy) * sh_coeffs[8];
-    }
 
-    // Band 3
-    if (HAS_SH_BAND_3) {
-        half xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
-        half xy = d.x * d.y;
-
-        result += SH_C3_H[0] * d.y * (3.0h * xx - yy) * sh_coeffs[9];
-        result += SH_C3_H[1] * xy * d.z * sh_coeffs[10];
-        result += SH_C3_H[2] * d.y * (4.0h * zz - xx - yy) * sh_coeffs[11];
-        result += SH_C3_H[3] * d.z * (2.0h * zz - 3.0h * xx - 3.0h * yy) * sh_coeffs[12];
-        result += SH_C3_H[4] * d.x * (4.0h * zz - xx - yy) * sh_coeffs[13];
-        result += SH_C3_H[5] * d.z * (xx - yy) * sh_coeffs[14];
-        result += SH_C3_H[6] * d.x * (xx - 3.0h * yy) * sh_coeffs[15];
+        if (HAS_SH_BAND_3) {
+            result += SH_C3_H[0] * d.y * (3.0h * xx - yy) * sh_coeffs[9];
+            result += SH_C3_H[1] * xy * d.z * sh_coeffs[10];
+            result += SH_C3_H[2] * d.y * (4.0h * zz - xx - yy) * sh_coeffs[11];
+            result += SH_C3_H[3] * d.z * (2.0h * zz - 3.0h * xx - 3.0h * yy) * sh_coeffs[12];
+            result += SH_C3_H[4] * d.x * (4.0h * zz - xx - yy) * sh_coeffs[13];
+            result += SH_C3_H[5] * d.z * (xx - yy) * sh_coeffs[14];
+            result += SH_C3_H[6] * d.x * (xx - 3.0h * yy) * sh_coeffs[15];
+        }
     }
 
     if (SH_DEGREE >= 4) result += half3(evaluateBand4(float3(d), sh_coeffs + 16));
@@ -136,7 +137,7 @@ half4 evaluateSHSpecializedHalf(float3 dir, device const half3* sh_coeffs) {
 // Half-precision SH evaluation with runtime degree parameter (the fast SH render path).
 // DC comes per splat and sh_bands holds the bands above it, so sh_bands[0] is coefficient 1.
 half4 evaluateSHHalf(float3 dir, half3 sh_dc, device const half3* sh_bands, uint degree) {
-    half3 d = half3(normalize(dir));
+    half3 d = half3(safeNormalizeDir(dir));
 
     half3 result = half3(0.5h) + SH_C0_H * sh_dc;
 
@@ -155,19 +156,16 @@ half4 evaluateSHHalf(float3 dir, half3 sh_dc, device const half3* sh_bands, uint
         result += SH_C2_H[2] * (2.0h * zz - xx - yy) * sh_bands[5];
         result += SH_C2_H[3] * xz * sh_bands[6];
         result += SH_C2_H[4] * (xx - yy) * sh_bands[7];
-    }
 
-    if (degree >= 3) {
-        half xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
-        half xy = d.x * d.y;
-
-        result += SH_C3_H[0] * d.y * (3.0h * xx - yy) * sh_bands[8];
-        result += SH_C3_H[1] * xy * d.z * sh_bands[9];
-        result += SH_C3_H[2] * d.y * (4.0h * zz - xx - yy) * sh_bands[10];
-        result += SH_C3_H[3] * d.z * (2.0h * zz - 3.0h * xx - 3.0h * yy) * sh_bands[11];
-        result += SH_C3_H[4] * d.x * (4.0h * zz - xx - yy) * sh_bands[12];
-        result += SH_C3_H[5] * d.z * (xx - yy) * sh_bands[13];
-        result += SH_C3_H[6] * d.x * (xx - 3.0h * yy) * sh_bands[14];
+        if (degree >= 3) {
+            result += SH_C3_H[0] * d.y * (3.0h * xx - yy) * sh_bands[8];
+            result += SH_C3_H[1] * xy * d.z * sh_bands[9];
+            result += SH_C3_H[2] * d.y * (4.0h * zz - xx - yy) * sh_bands[10];
+            result += SH_C3_H[3] * d.z * (2.0h * zz - 3.0h * xx - 3.0h * yy) * sh_bands[11];
+            result += SH_C3_H[4] * d.x * (4.0h * zz - xx - yy) * sh_bands[12];
+            result += SH_C3_H[5] * d.z * (xx - yy) * sh_bands[13];
+            result += SH_C3_H[6] * d.x * (xx - 3.0h * yy) * sh_bands[14];
+        }
     }
 
     if (degree >= 4) result += half3(evaluateBand4(float3(d), sh_bands + 15));
@@ -181,8 +179,7 @@ half4 evaluateSHHalf(float3 dir, half3 sh_dc, device const half3* sh_bands, uint
 // When function constants are set, this version eliminates all runtime branches.
 // ============================================================================
 float4 evaluateSHSpecialized(float3 dir, device const float3* sh_coeffs) {
-    // Normalize direction
-    float3 d = normalize(dir);
+    float3 d = safeNormalizeDir(dir);
 
     // Band 0 (DC term) plus ambient offset (see SOG spec §3.4)
     float3 result = float3(0.5f) + SH_C0 * sh_coeffs[0];
@@ -194,7 +191,7 @@ float4 evaluateSHSpecialized(float3 dir, device const float3* sh_coeffs) {
         result -= SH_C1 * d.x * sh_coeffs[3];
     }
 
-    // Band 2 - compile-time check via function constant
+    // Band 2 & Band 3 share quadratic terms
     if (HAS_SH_BAND_2) {
         float xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
         float xy = d.x * d.y, yz = d.y * d.z, xz = d.x * d.z;
@@ -204,20 +201,16 @@ float4 evaluateSHSpecialized(float3 dir, device const float3* sh_coeffs) {
         result += SH_C2[2] * (2.0f * zz - xx - yy) * sh_coeffs[6];
         result += SH_C2[3] * xz * sh_coeffs[7];
         result += SH_C2[4] * (xx - yy) * sh_coeffs[8];
-    }
 
-    // Band 3 - compile-time check via function constant
-    if (HAS_SH_BAND_3) {
-        float xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
-        float xy = d.x * d.y;
-
-        result += SH_C3[0] * d.y * (3.0f * xx - yy) * sh_coeffs[9];
-        result += SH_C3[1] * xy * d.z * sh_coeffs[10];
-        result += SH_C3[2] * d.y * (4.0f * zz - xx - yy) * sh_coeffs[11];
-        result += SH_C3[3] * d.z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh_coeffs[12];
-        result += SH_C3[4] * d.x * (4.0f * zz - xx - yy) * sh_coeffs[13];
-        result += SH_C3[5] * d.z * (xx - yy) * sh_coeffs[14];
-        result += SH_C3[6] * d.x * (xx - 3.0f * yy) * sh_coeffs[15];
+        if (HAS_SH_BAND_3) {
+            result += SH_C3[0] * d.y * (3.0f * xx - yy) * sh_coeffs[9];
+            result += SH_C3[1] * xy * d.z * sh_coeffs[10];
+            result += SH_C3[2] * d.y * (4.0f * zz - xx - yy) * sh_coeffs[11];
+            result += SH_C3[3] * d.z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh_coeffs[12];
+            result += SH_C3[4] * d.x * (4.0f * zz - xx - yy) * sh_coeffs[13];
+            result += SH_C3[5] * d.z * (xx - yy) * sh_coeffs[14];
+            result += SH_C3[6] * d.x * (xx - 3.0f * yy) * sh_coeffs[15];
+        }
     }
 
     // Clamp negative values and limit to [0, 1]
@@ -231,8 +224,7 @@ float4 evaluateSHSpecialized(float3 dir, device const float3* sh_coeffs) {
 // Use evaluateSHSpecialized with function constants for better performance.
 // ============================================================================
 float4 evaluateSH(float3 dir, device const float3* sh_coeffs, uint degree) {
-    // Normalize direction
-    float3 d = normalize(dir);
+    float3 d = safeNormalizeDir(dir);
 
     // Band 0 (DC term) plus ambient offset (see SOG spec §3.4)
     float3 result = float3(0.5f) + SH_C0 * sh_coeffs[0];
@@ -245,7 +237,7 @@ float4 evaluateSH(float3 dir, device const float3* sh_coeffs, uint degree) {
     }
 
     if (degree >= 2) {
-        // Band 2
+        // Band 2 & Band 3 share quadratic terms
         float xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
         float xy = d.x * d.y, yz = d.y * d.z, xz = d.x * d.z;
 
@@ -254,20 +246,16 @@ float4 evaluateSH(float3 dir, device const float3* sh_coeffs, uint degree) {
         result += SH_C2[2] * (2.0f * zz - xx - yy) * sh_coeffs[6];
         result += SH_C2[3] * xz * sh_coeffs[7];
         result += SH_C2[4] * (xx - yy) * sh_coeffs[8];
-    }
 
-    if (degree >= 3) {
-        // Band 3
-        float xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
-        float xy = d.x * d.y;
-
-        result += SH_C3[0] * d.y * (3.0f * xx - yy) * sh_coeffs[9];
-        result += SH_C3[1] * xy * d.z * sh_coeffs[10];
-        result += SH_C3[2] * d.y * (4.0f * zz - xx - yy) * sh_coeffs[11];
-        result += SH_C3[3] * d.z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh_coeffs[12];
-        result += SH_C3[4] * d.x * (4.0f * zz - xx - yy) * sh_coeffs[13];
-        result += SH_C3[5] * d.z * (xx - yy) * sh_coeffs[14];
-        result += SH_C3[6] * d.x * (xx - 3.0f * yy) * sh_coeffs[15];
+        if (degree >= 3) {
+            result += SH_C3[0] * d.y * (3.0f * xx - yy) * sh_coeffs[9];
+            result += SH_C3[1] * xy * d.z * sh_coeffs[10];
+            result += SH_C3[2] * d.y * (4.0f * zz - xx - yy) * sh_coeffs[11];
+            result += SH_C3[3] * d.z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh_coeffs[12];
+            result += SH_C3[4] * d.x * (4.0f * zz - xx - yy) * sh_coeffs[13];
+            result += SH_C3[5] * d.z * (xx - yy) * sh_coeffs[14];
+            result += SH_C3[6] * d.x * (xx - 3.0f * yy) * sh_coeffs[15];
+        }
     }
 
     // Clamp negative values and limit to [0, 1]

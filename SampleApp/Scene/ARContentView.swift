@@ -548,6 +548,7 @@ struct ARMetalKitView: UIViewRepresentable {
         let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tapGesture.numberOfTapsRequired = 1
         tapGesture.numberOfTouchesRequired = 1
+        tapGesture.delegate = context.coordinator
         
         // Store renderer reference in coordinator
         context.coordinator.renderer = renderer
@@ -558,12 +559,14 @@ struct ARMetalKitView: UIViewRepresentable {
         
         // Add pinch gesture for scaling
         let pinchGesture = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        pinchGesture.delegate = context.coordinator
         context.coordinator.metalView = view
         view.addGestureRecognizer(pinchGesture)
         print("AR: Added pinch gesture recognizer")
         
         // Add rotation gesture for rotating splats
         let rotationGesture = UIRotationGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleRotation(_:)))
+        rotationGesture.delegate = context.coordinator
         view.addGestureRecognizer(rotationGesture)
         print("AR: Added rotation gesture recognizer")
         
@@ -571,6 +574,7 @@ struct ARMetalKitView: UIViewRepresentable {
         let panGesture = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
         panGesture.minimumNumberOfTouches = 2
         panGesture.maximumNumberOfTouches = 2
+        panGesture.delegate = context.coordinator
         view.addGestureRecognizer(panGesture)
         print("AR: Added pan gesture recognizer")
     }

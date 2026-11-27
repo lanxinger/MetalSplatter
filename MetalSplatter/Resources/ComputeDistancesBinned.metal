@@ -35,18 +35,20 @@ kernel void setupCameraRelativeBins(constant float& minDist [[buffer(0)]],
     if (index > 0) return; // Only one thread needed
 
     float range = maxDist - minDist;
-    uint bucketCount = (1 << compareBits) + 1;
+    uint bucketCount = (1u << compareBits) + 1u;
 
     // Determine camera bin based on sort mode
     uint cameraBin;
     if (sortByDistance) {
         // For radial sort with inverted distances, camera (dist=0) maps to the last bin
         cameraBin = NUM_BINS - 1;
-    } else {
+    } else if (range > 1e-6f) {
         // For linear sort, calculate where camera falls in the projected distance range
-        float cameraOffsetFromRangeStart = 0 - minDist;
-        float cameraBinFloat = (cameraOffsetFromRangeStart / range) * NUM_BINS;
-        cameraBin = clamp((uint)floor(cameraBinFloat), 0u, NUM_BINS - 1);
+        float cameraOffsetFromRangeStart = -minDist;
+        float cameraBinFloat = clamp((cameraOffsetFromRangeStart / range) * float(NUM_BINS), 0.0f, float(NUM_BINS - 1));
+        cameraBin = min((uint)floor(cameraBinFloat), NUM_BINS - 1);
+    } else {
+        cameraBin = 0;
     }
 
     // Calculate weight by distance lookup
@@ -82,10 +84,20 @@ kernel void setupCameraRelativeBins(constant float& minDist [[buffer(0)]],
         accumulated += binParams.binDivider[i];
     }
 
-    // Adjust last bin to fit exactly
+    // Adjust bins to fit within bucketCount without unsigned underflow
     if (accumulated > bucketCount) {
         uint excess = accumulated - bucketCount;
-        binParams.binDivider[NUM_BINS - 1] = max(1u, binParams.binDivider[NUM_BINS - 1] - excess);
+        for (int i = int(NUM_BINS) - 1; i >= 0 && excess > 0; --i) {
+            uint reducible = binParams.binDivider[i] > 1u ? (binParams.binDivider[i] - 1u) : 0u;
+            uint delta = min(reducible, excess);
+            binParams.binDivider[i] -= delta;
+            excess -= delta;
+        }
+        uint running = 0;
+        for (uint i = 0; i < NUM_BINS; ++i) {
+            binParams.binBase[i] = running;
+            running += binParams.binDivider[i];
+        }
     }
 
     // Add safety entry for edge case where bin >= numBins
@@ -96,7 +108,7 @@ kernel void setupCameraRelativeBins(constant float& minDist [[buffer(0)]],
 // Compute binned distances with camera-relative precision
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void computeSplatDistancesBinned(uint index [[thread_position_in_grid]],
-                                       constant Splat* splatArray [[buffer(0)]],
+                                       const device Splat* splatArray [[buffer(0)]],
                                        device uint* binnedDistances [[buffer(1)]],
                                        constant float3& cameraPosition [[buffer(2)]],
                                        constant float3& cameraForward [[buffer(3)]],
@@ -111,30 +123,27 @@ kernel void computeSplatDistancesBinned(uint index [[thread_position_in_grid]],
     Splat splat = splatArray[index];
     float3 splatPos = float3(splat.position);
 
-    // Calculate raw distance
+    // Calculate raw distance normalized to [0, range]
     float dist;
     if (sortByDistance) {
         float3 delta = splatPos - cameraPosition;
-        dist = length(delta);
-        // Invert for radial sort (far objects rendered first)
-        dist = range - dist;
+        float radialDist = length(delta);
+        // Invert for radial sort (far objects -> 0, camera/minDist -> range)
+        dist = (minDist + range) - radialDist;
     } else {
         // Project onto forward vector for depth sorting
         float3 delta = splatPos - cameraPosition;
-        dist = dot(delta, cameraForward);
+        dist = dot(delta, cameraForward) - minDist;
     }
 
-    // Normalize distance to [0, range]
-    dist = dist - minDist;
-
-    // Map to bin with precision allocation
-    float invBinRange = NUM_BINS / range;
-    float d = dist * invBinRange;
+    // Map to bin with precision allocation (clamped in float space before uint cast)
+    float safeRange = max(range, 1e-6f);
+    float d = clamp(dist * (float(NUM_BINS) / safeRange), 0.0f, float(NUM_BINS) - 1e-4f);
     uint bin = min((uint)d, NUM_BINS - 1);
-    float binFraction = d - (float)bin;
+    float binFraction = saturate(d - (float)bin);
 
     // Calculate sort key with camera-relative precision
-    uint sortKey = binParams.binBase[bin] + (uint)(binParams.binDivider[bin] * binFraction);
+    uint sortKey = binParams.binBase[bin] + (uint)(float(binParams.binDivider[bin]) * binFraction);
 
     binnedDistances[index] = sortKey;
 }
@@ -142,7 +151,7 @@ kernel void computeSplatDistancesBinned(uint index [[thread_position_in_grid]],
 // Simple version without binning for comparison
 [[kernel, max_total_threads_per_threadgroup(256)]]
 kernel void computeSplatDistancesSimple(uint index [[thread_position_in_grid]],
-                                       constant Splat* splatArray [[buffer(0)]],
+                                       const device Splat* splatArray [[buffer(0)]],
                                        device float* distances [[buffer(1)]],
                                        constant float3& cameraPosition [[buffer(2)]],
                                        constant float3& cameraForward [[buffer(3)]],

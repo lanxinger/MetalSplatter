@@ -73,10 +73,9 @@ void countingSortHistogram(
             depth = dot(delta, cameraForward);
         }
 
-        // Quantize depth to bin index
-        // Map depth to [0, binCount-1] range
-        float normalizedDepth = (depth - params.minDepth) * params.invRange;
-        uint bin = clamp(uint(normalizedDepth), 0u, params.binCount - 1);
+        // Quantize depth to bin index (clamp in float space before uint cast to avoid UB on negatives)
+        float normalizedDepth = clamp((depth - params.minDepth) * params.invRange, 0.0f, float(params.binCount - 1));
+        uint bin = min(uint(normalizedDepth), params.binCount - 1);
 
         // For back-to-front rendering, invert the bin order
         bin = params.binCount - 1 - bin;
@@ -112,8 +111,8 @@ void countingSortHistogramNoEdit(
             depth = dot(delta, cameraForward);
         }
 
-        float normalizedDepth = (depth - params.minDepth) * params.invRange;
-        uint bin = clamp(uint(normalizedDepth), 0u, params.binCount - 1);
+        float normalizedDepth = clamp((depth - params.minDepth) * params.invRange, 0.0f, float(params.binCount - 1));
+        uint bin = min(uint(normalizedDepth), params.binCount - 1);
         bin = params.binCount - 1 - bin;
 
         cachedBins[i] = ushort(bin);
@@ -156,10 +155,10 @@ void countingSortHistogramWeighted(
             depth = dot(delta, cameraForward);
         }
 
-        // Map depth to distance bin [0, NUM_DISTANCE_BINS-1]
-        float normalizedDist = (depth - binParams.minDepth) * binParams.invRange;
-        uint distBin = clamp(uint(normalizedDist), 0u, NUM_DISTANCE_BINS - 1);
-        float binFraction = normalizedDist - float(distBin);
+        // Map depth to distance bin [0, NUM_DISTANCE_BINS-1] with float clamp before uint cast
+        float normalizedDist = clamp((depth - binParams.minDepth) * binParams.invRange, 0.0f, float(NUM_DISTANCE_BINS) - 1e-4f);
+        uint distBin = min(uint(normalizedDist), NUM_DISTANCE_BINS - 1);
+        float binFraction = saturate(normalizedDist - float(distBin));
 
         // Apply camera-relative precision weighting
         // Bins near camera get more precision (more sub-buckets)
@@ -201,9 +200,9 @@ void countingSortHistogramWeightedNoEdit(
             depth = dot(delta, cameraForward);
         }
 
-        float normalizedDist = (depth - binParams.minDepth) * binParams.invRange;
-        uint distBin = clamp(uint(normalizedDist), 0u, NUM_DISTANCE_BINS - 1);
-        float binFraction = normalizedDist - float(distBin);
+        float normalizedDist = clamp((depth - binParams.minDepth) * binParams.invRange, 0.0f, float(NUM_DISTANCE_BINS) - 1e-4f);
+        uint distBin = min(uint(normalizedDist), NUM_DISTANCE_BINS - 1);
+        float binFraction = saturate(normalizedDist - float(distBin));
 
         uint sortKey = binParams.binBase[distBin] + uint(float(binParams.binDivider[distBin]) * binFraction);
         sortKey = min(sortKey, binParams.totalBuckets - 1);
@@ -240,8 +239,8 @@ void countingSortHistogramNoCaching(
             depth = dot(delta, cameraForward);
         }
 
-        float normalizedDepth = (depth - params.minDepth) * params.invRange;
-        uint bin = clamp(uint(normalizedDepth), 0u, params.binCount - 1);
+        float normalizedDepth = clamp((depth - params.minDepth) * params.invRange, 0.0f, float(params.binCount - 1));
+        uint bin = min(uint(normalizedDepth), params.binCount - 1);
         bin = params.binCount - 1 - bin;
 
         atomic_fetch_add_explicit(&histogram[bin], 1, memory_order_relaxed);
@@ -281,6 +280,8 @@ void countingSortPrefixSumParallel(
     uint tid [[thread_position_in_threadgroup]],
     uint tgSize [[threads_per_threadgroup]]
 ) {
+    if (binCount == 0) return;
+
     // Load into threadgroup memory
     for (uint index = tid; index < binCount; index += tgSize) {
         temp[index] = histogram[index];
@@ -340,6 +341,12 @@ void countingSortBlockPrefixSum(
     uint tgSize [[threads_per_threadgroup]]
 ) {
     uint blockStart = blockId * blockSize;
+    if (blockStart >= binCount) {
+        if (tid == 0) {
+            blockSums[blockId] = 0;
+        }
+        return;
+    }
     uint blockEnd = min(blockStart + blockSize, binCount);
     uint localCount = blockEnd - blockStart;
 

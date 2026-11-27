@@ -190,7 +190,7 @@ struct EditableSplatStoreSnapshot: Sendable {
 enum SplatEditHistoryEntry: Sendable {
     case states([EditableSplatStateChange])
     case points([EditableSplatPointChange])
-    case snapshot(EditableSplatStoreSnapshot)
+    case snapshot(before: EditableSplatStoreSnapshot, after: EditableSplatStoreSnapshot)
 }
 
 struct EditableSplatStore: Sendable {
@@ -593,7 +593,7 @@ struct EditableSplatStore: Sendable {
             result.append(current.index)
 
             let searchRadius = max(current.radius * 2.5, cellSize)
-            let cellRange = max(1, Int(ceil(Double(searchRadius / cellSize))))
+            let cellRange = min(max(1, Int(ceil(Double(searchRadius / cellSize)))), 64)
             let currentCell = Self.gridCell(for: current.normalized, cellSize: cellSize)
 
             for deltaY in -cellRange...cellRange {
@@ -802,7 +802,8 @@ struct EditableSplatStore: Sendable {
     private static func project(_ position: SIMD3<Float>,
                                 viewport: SplatRenderer.ViewportDescriptor) -> SIMD2<Float>? {
         let clip = viewport.projectionMatrix * viewport.viewMatrix * SIMD4<Float>(position, 1)
-        guard abs(clip.w) > .ulpOfOne else { return nil }
+        // Reject points behind or on the camera plane (clip.w <= 0)
+        guard clip.w > .ulpOfOne else { return nil }
 
         let ndc = clip / clip.w
         return SIMD2<Float>(
@@ -1003,6 +1004,7 @@ public actor SplatEditor {
         pivot: SIMD3<Float>,
         scope: SplatTransformPreviewScope = .selection
     ) async {
+        try? clearPreviewTransformState()
         previewTransform = PreviewTransformState(pivot: pivot, transform: .identity)
         switch scope {
         case .selection:
@@ -1114,12 +1116,12 @@ public actor SplatEditor {
     }
 
     public func duplicateSelection() async throws {
+        try clearPreviewTransformState()
         let before = store.snapshot
         let changedIndices = store.duplicateSelection()
         guard !changedIndices.isEmpty else { return }
 
-        pushHistory(.snapshot(before))
-        previewTransform = nil
+        pushHistory(.snapshot(before: before, after: store.snapshot))
         try renderer.replaceAllSplats(with: store.points, sceneIndices: store.sceneIndices)
         previewTransformIndices = Array(repeating: 0, count: store.points.count)
         previewTransformTouchedIndices = []
@@ -1128,11 +1130,11 @@ public actor SplatEditor {
     }
 
     public func separateSelection() async throws {
+        try clearPreviewTransformState()
         let before = store.snapshot
         guard store.separateSelection() else { return }
 
-        pushHistory(.snapshot(before))
-        previewTransform = nil
+        pushHistory(.snapshot(before: before, after: store.snapshot))
         try renderer.replaceAllSplats(with: store.points, sceneIndices: store.sceneIndices)
         previewTransformIndices = Array(repeating: 0, count: store.points.count)
         previewTransformTouchedIndices = []
@@ -1243,8 +1245,8 @@ public actor SplatEditor {
         case .points(let changes):
             store.applyPointChanges(changes, useNewValues: useNewValues)
             try renderer.updateSplats(store.points, at: changes.map(\.index))
-        case .snapshot(let snapshot):
-            store.restore(snapshot)
+        case .snapshot(let before, let after):
+            store.restore(useNewValues ? after : before)
             previewTransform = nil
             previewTransformIndices = Array(repeating: 0, count: store.points.count)
             previewTransformTouchedIndices = []

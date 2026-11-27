@@ -61,6 +61,7 @@ struct SampleApp: App {
 
 #if os(visionOS)
     @State private var visionSceneRenderer: VisionSceneRenderer?
+    @State private var visionLoadTask: Task<Void, Never>?
 #endif
 
     var body: some Scene {
@@ -87,7 +88,8 @@ struct SampleApp: App {
 #if os(visionOS)
         ImmersiveSpace(for: ModelIdentifier.self) { modelIdentifier in
             CompositorLayer(configuration: ContentStageConfiguration()) { layerRenderer in
-                Task {
+                visionLoadTask?.cancel()
+                visionLoadTask = Task {
                     do {
                         if let existingRenderer = visionSceneRenderer,
                            existingRenderer.layerRenderer === layerRenderer,
@@ -99,14 +101,22 @@ struct SampleApp: App {
 
                         let renderer = try VisionSceneRenderer(layerRenderer)
                         try await renderer.load(modelIdentifier.wrappedValue)
+                        guard !Task.isCancelled else {
+                            renderer.stopRenderLoop()
+                            return
+                        }
                         visionSceneRenderer = renderer
                         renderer.startRenderLoop()
                     } catch {
-                        print("Error initializing or loading renderer: \(error.localizedDescription)")
+                        if !Task.isCancelled {
+                            print("Error initializing or loading renderer: \(error.localizedDescription)")
+                        }
                     }
                 }
             }
             .onDisappear {
+                visionLoadTask?.cancel()
+                visionLoadTask = nil
                 visionSceneRenderer?.stopRenderLoop()
                 visionSceneRenderer = nil
             }

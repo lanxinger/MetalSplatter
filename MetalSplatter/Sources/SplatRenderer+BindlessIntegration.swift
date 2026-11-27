@@ -7,6 +7,7 @@ import os
 // Associated object keys
 private nonisolated(unsafe) var bindlessPipelineStateKey: UInt8 = 0
 private nonisolated(unsafe) var bindlessArgumentBufferKey: UInt8 = 0
+private nonisolated(unsafe) var bindlessArgumentEncoderKey: UInt8 = 0
 
 extension SplatRenderer {
 
@@ -105,8 +106,9 @@ extension SplatRenderer {
             throw SplatRendererError.failedToLoadShaderFunction(name: "metal4_splatVertex")
         }
 
-        // makeArgumentEncoder returns non-optional MTLArgumentEncoder
+        // makeArgumentEncoder returns non-optional MTLArgumentEncoder; cache it to avoid per-frame creation
         let argumentEncoder = vertexFunction.makeArgumentEncoder(bufferIndex: 0)
+        objc_setAssociatedObject(self, &bindlessArgumentEncoderKey, argumentEncoder, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
         guard let argumentBuffer = device.makeBuffer(length: argumentEncoder.encodedLength, options: .storageModeShared) else {
             throw BindlessError.argumentBufferCreationFailed
@@ -123,15 +125,18 @@ extension SplatRenderer {
             return
         }
 
-        // Use function constants for consistency with pipeline creation
-        let functionConstants = splatFunctionConstants()
-
-        guard let vertexFunction = try? library.makeFunction(name: "metal4_splatVertex", constantValues: functionConstants) else {
-            return
+        let argumentEncoder: MTLArgumentEncoder
+        if let cached = objc_getAssociatedObject(self, &bindlessArgumentEncoderKey) as? MTLArgumentEncoder {
+            argumentEncoder = cached
+        } else {
+            let functionConstants = splatFunctionConstants()
+            guard let vertexFunction = try? library.makeFunction(name: "metal4_splatVertex", constantValues: functionConstants) else {
+                return
+            }
+            argumentEncoder = vertexFunction.makeArgumentEncoder(bufferIndex: 0)
+            objc_setAssociatedObject(self, &bindlessArgumentEncoderKey, argumentEncoder, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
 
-        // makeArgumentEncoder returns non-optional MTLArgumentEncoder
-        let argumentEncoder = vertexFunction.makeArgumentEncoder(bufferIndex: 0)
         argumentEncoder.setArgumentBuffer(argumentBuffer, offset: 0)
         argumentEncoder.setBuffer(splatBuffer.buffer, offset: 0, index: 0)  // splatBuffer [[id(0)]]
         argumentEncoder.setBuffer(dynamicUniformBuffers, offset: uniformBufferOffset, index: 1)  // uniformsArray [[id(1)]]
@@ -219,10 +224,11 @@ extension SplatRenderer {
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
 
         if let depthTexture = depthTexture {
+            let reverseZ = viewports.first.map { Self.isReverseZProjection($0.projectionMatrix) } ?? false
             renderPassDescriptor.depthAttachment.texture = depthTexture
             renderPassDescriptor.depthAttachment.loadAction = .clear
             renderPassDescriptor.depthAttachment.storeAction = depthStoreAction
-            renderPassDescriptor.depthAttachment.clearDepth = 0.0
+            renderPassDescriptor.depthAttachment.clearDepth = reverseZ ? 0.0 : 1.0
         }
 
         guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {

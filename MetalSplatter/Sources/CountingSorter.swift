@@ -215,7 +215,12 @@ internal class CountingSorter {
             // For linear sort, camera is at depth 0 relative to itself
             let cameraOffsetFromRangeStart = 0 - minDepth
             let cameraBinFloat = (cameraOffsetFromRangeStart / range) * Float(Self.numDistanceBins)
-            cameraBin = max(0, min(Self.numDistanceBins - 1, Int(cameraBinFloat)))
+            if cameraBinFloat.isFinite {
+                let clampedFloat = max(0.0, min(Float(Self.numDistanceBins - 1), cameraBinFloat))
+                cameraBin = Int(clampedFloat)
+            } else {
+                cameraBin = 0
+            }
         }
 
         // Calculate weight by distance from camera bin
@@ -247,11 +252,22 @@ internal class CountingSorter {
                     accumulated += buckets
                 }
 
-                // Adjust last bin to fit exactly
+                // Adjust bins to fit within binCount without unsigned underflow
                 if accumulated > UInt32(binCount) {
-                    let excess = accumulated - UInt32(binCount)
-                    let lastIdx = Self.numDistanceBins - 1
-                    divider[lastIdx] = max(1, divider[lastIdx] - excess)
+                    var excess = accumulated - UInt32(binCount)
+                    var i = Self.numDistanceBins - 1
+                    while i >= 0 && excess > 0 {
+                        let reducible = divider[i] > 1 ? (divider[i] - 1) : 0
+                        let delta = min(reducible, excess)
+                        divider[i] -= delta
+                        excess -= delta
+                        i -= 1
+                    }
+                    var running: UInt32 = 0
+                    for j in 0..<Self.numDistanceBins {
+                        base[j] = running
+                        running += divider[j]
+                    }
                 }
 
                 // Safety entry
@@ -433,174 +449,143 @@ internal class CountingSorter {
         let threadsPerGroup = min(256, histogramPipeline.maxTotalThreadsPerThreadgroup)
         let threadgroups = (splatCount + threadsPerGroup - 1) / threadsPerGroup
 
-        // Pass 1: Reset histogram
-        if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            encoder.label = "CountingSort Reset"
-            encoder.setComputePipelineState(resetHistogramPipeline)
-            encoder.setBuffer(histogram, offset: 0, index: 0)
-            encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 1)
+        // Single serial compute encoder across all counting-sort passes avoids repeated
+        // encoder creation overhead and GPU pass flushes on Apple Silicon.
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        encoder.label = "CountingSort"
+        defer { encoder.endEncoding() }
 
-            let resetThreadgroups = (binCount + 255) / 256
-            encoder.dispatchThreadgroups(
-                MTLSize(width: resetThreadgroups, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-            )
-            encoder.endEncoding()
-        }
+        // Pass 1: Reset histogram
+        encoder.setComputePipelineState(resetHistogramPipeline)
+        encoder.setBuffer(histogram, offset: 0, index: 0)
+        encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 1)
+
+        let resetThreadgroups = (binCount + 255) / 256
+        encoder.dispatchThreadgroups(
+            MTLSize(width: resetThreadgroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
 
         // Pass 2: Build histogram AND cache bin indices
-        if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            if useCameraRelativeBinning {
-                // Use camera-relative weighted binning for better near-camera precision
-                encoder.label = "CountingSort Histogram (Weighted)"
-                encoder.setComputePipelineState(shouldFilterEditingState ? histogramWeightedPipeline : histogramWeightedNoEditPipeline)
+        if useCameraRelativeBinning {
+            encoder.setComputePipelineState(shouldFilterEditingState ? histogramWeightedPipeline : histogramWeightedNoEditPipeline)
 
-                var binParams = computeCameraRelativeBinParams(
-                    minDepth: bounds.min,
-                    maxDepth: bounds.max,
-                    cameraPosition: cameraPosition,
-                    sortByDistance: sortByDistance,
-                    binCount: binCount
-                )
-
-                encoder.setBuffer(splatBuffer, offset: 0, index: 0)
-                encoder.setBuffer(histogram, offset: 0, index: 1)
-                encoder.setBytes(&params, length: MemoryLayout<CountingSortParams>.size, index: 2)
-                encoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
-                encoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 4)
-                encoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 5)
-                encoder.setBuffer(cachedBins, offset: 0, index: 6)
-                encoder.setBytes(&binParams, length: MemoryLayout<CameraRelativeBinParams>.size, index: 7)
-                if shouldFilterEditingState, let editStateBuffer {
-                    encoder.setBuffer(editStateBuffer, offset: 0, index: 8)
-                }
-            } else {
-                // Standard uniform binning
-                encoder.label = "CountingSort Histogram"
-                encoder.setComputePipelineState(shouldFilterEditingState ? histogramPipeline : histogramNoEditPipeline)
-                encoder.setBuffer(splatBuffer, offset: 0, index: 0)
-                encoder.setBuffer(histogram, offset: 0, index: 1)
-                encoder.setBytes(&params, length: MemoryLayout<CountingSortParams>.size, index: 2)
-                encoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
-                encoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 4)
-                encoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 5)
-                encoder.setBuffer(cachedBins, offset: 0, index: 6)
-                if shouldFilterEditingState, let editStateBuffer {
-                    encoder.setBuffer(editStateBuffer, offset: 0, index: 7)
-                }
-            }
-
-            encoder.dispatchThreadgroups(
-                MTLSize(width: threadgroups, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1)
+            var binParams = computeCameraRelativeBinParams(
+                minDepth: bounds.min,
+                maxDepth: bounds.max,
+                cameraPosition: cameraPosition,
+                sortByDistance: sortByDistance,
+                binCount: binCount
             )
-            encoder.endEncoding()
+
+            encoder.setBuffer(splatBuffer, offset: 0, index: 0)
+            encoder.setBuffer(histogram, offset: 0, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<CountingSortParams>.size, index: 2)
+            encoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
+            encoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 4)
+            encoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 5)
+            encoder.setBuffer(cachedBins, offset: 0, index: 6)
+            encoder.setBytes(&binParams, length: MemoryLayout<CameraRelativeBinParams>.size, index: 7)
+            if shouldFilterEditingState, let editStateBuffer {
+                encoder.setBuffer(editStateBuffer, offset: 0, index: 8)
+            }
+        } else {
+            encoder.setComputePipelineState(shouldFilterEditingState ? histogramPipeline : histogramNoEditPipeline)
+            encoder.setBuffer(splatBuffer, offset: 0, index: 0)
+            encoder.setBuffer(histogram, offset: 0, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<CountingSortParams>.size, index: 2)
+            encoder.setBytes(&cameraPos, length: MemoryLayout<SIMD3<Float>>.size, index: 3)
+            encoder.setBytes(&cameraFwd, length: MemoryLayout<SIMD3<Float>>.size, index: 4)
+            encoder.setBytes(&sortByDist, length: MemoryLayout<Bool>.size, index: 5)
+            encoder.setBuffer(cachedBins, offset: 0, index: 6)
+            if shouldFilterEditingState, let editStateBuffer {
+                encoder.setBuffer(editStateBuffer, offset: 0, index: 7)
+            }
         }
 
+        encoder.dispatchThreadgroups(
+            MTLSize(width: threadgroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1)
+        )
+
         // Pass 3: Prefix sum (converts histogram to starting indices)
-        // Use blocked approach for large bin counts that exceed threadgroup memory
         let blockCount = (binCount + maxPrefixSumBlockSize - 1) / maxPrefixSumBlockSize
 
         if blockCount > 1, let blockSums = blockSumsBuffer {
-            // Blocked 3-phase prefix sum for large bin counts
             var blockSizeVar = UInt32(maxPrefixSumBlockSize)
 
             // Phase 1: Local prefix sum per block, output block totals
-            if let encoder = commandBuffer.makeComputeCommandEncoder() {
-                encoder.label = "CountingSort BlockPrefixSum"
-                encoder.setComputePipelineState(blockPrefixSumPipeline)
-                encoder.setBuffer(histogram, offset: 0, index: 0)
-                encoder.setBuffer(prefixSum, offset: 0, index: 1)
-                encoder.setBuffer(blockSums, offset: 0, index: 2)
-                encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 3)
-                encoder.setBytes(&blockSizeVar, length: MemoryLayout<UInt32>.size, index: 4)
-                encoder.setThreadgroupMemoryLength(maxPrefixSumBlockSize * MemoryLayout<UInt32>.stride, index: 0)
-                encoder.dispatchThreadgroups(
-                    MTLSize(width: blockCount, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: min(256, maxPrefixSumBlockSize), height: 1, depth: 1)
-                )
-                encoder.endEncoding()
-            }
+            encoder.setComputePipelineState(blockPrefixSumPipeline)
+            encoder.setBuffer(histogram, offset: 0, index: 0)
+            encoder.setBuffer(prefixSum, offset: 0, index: 1)
+            encoder.setBuffer(blockSums, offset: 0, index: 2)
+            encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 3)
+            encoder.setBytes(&blockSizeVar, length: MemoryLayout<UInt32>.size, index: 4)
+            encoder.setThreadgroupMemoryLength(maxPrefixSumBlockSize * MemoryLayout<UInt32>.stride, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: blockCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(256, maxPrefixSumBlockSize), height: 1, depth: 1)
+            )
 
-            // Phase 2: Prefix sum of block totals (small array, single-thread is fine)
-            if let encoder = commandBuffer.makeComputeCommandEncoder() {
-                encoder.label = "CountingSort BlockSumsPrefixSum"
-                encoder.setComputePipelineState(blockSumsPrefixSumPipeline)
-                encoder.setBuffer(blockSums, offset: 0, index: 0)
-                var blockCountVar = UInt32(blockCount)
-                encoder.setBytes(&blockCountVar, length: MemoryLayout<UInt32>.size, index: 1)
-                encoder.dispatchThreadgroups(
-                    MTLSize(width: 1, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
-                )
-                encoder.endEncoding()
-            }
+            // Phase 2: Prefix sum of block totals
+            encoder.setComputePipelineState(blockSumsPrefixSumPipeline)
+            encoder.setBuffer(blockSums, offset: 0, index: 0)
+            var blockCountVar = UInt32(blockCount)
+            encoder.setBytes(&blockCountVar, length: MemoryLayout<UInt32>.size, index: 1)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+            )
 
             // Phase 3: Add block prefix to each element
-            if let encoder = commandBuffer.makeComputeCommandEncoder() {
-                encoder.label = "CountingSort AddBlockPrefix"
-                encoder.setComputePipelineState(addBlockPrefixPipeline)
-                encoder.setBuffer(prefixSum, offset: 0, index: 0)
-                encoder.setBuffer(blockSums, offset: 0, index: 1)
-                encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 2)
-                encoder.setBytes(&blockSizeVar, length: MemoryLayout<UInt32>.size, index: 3)
-                let addThreadgroups = (binCount + 255) / 256
-                encoder.dispatchThreadgroups(
-                    MTLSize(width: addThreadgroups, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-                )
-                encoder.endEncoding()
-            }
+            encoder.setComputePipelineState(addBlockPrefixPipeline)
+            encoder.setBuffer(prefixSum, offset: 0, index: 0)
+            encoder.setBuffer(blockSums, offset: 0, index: 1)
+            encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 2)
+            encoder.setBytes(&blockSizeVar, length: MemoryLayout<UInt32>.size, index: 3)
+            let addThreadgroups = (binCount + 255) / 256
+            encoder.dispatchThreadgroups(
+                MTLSize(width: addThreadgroups, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+            )
         } else {
-            // Single-thread prefix sum for small bin counts (fits in one block)
-            if let encoder = commandBuffer.makeComputeCommandEncoder() {
-                encoder.label = "CountingSort PrefixSum"
-                encoder.setComputePipelineState(prefixSumPipeline)
-                encoder.setBuffer(histogram, offset: 0, index: 0)
-                encoder.setBuffer(prefixSum, offset: 0, index: 1)
-                encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 2)
-                encoder.dispatchThreadgroups(
-                    MTLSize(width: 1, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
-                )
-                encoder.endEncoding()
-            }
+            // Single-thread prefix sum for small bin counts
+            encoder.setComputePipelineState(prefixSumPipeline)
+            encoder.setBuffer(histogram, offset: 0, index: 0)
+            encoder.setBuffer(prefixSum, offset: 0, index: 1)
+            encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 2)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+            )
         }
 
         // Pass 4: Copy prefix sum to bin offsets
-        if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            encoder.label = "CountingSort InitOffsets"
-            encoder.setComputePipelineState(initBinOffsetsPipeline)
-            encoder.setBuffer(prefixSum, offset: 0, index: 0)
-            encoder.setBuffer(binOffsets, offset: 0, index: 1)
-            encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 2)
+        encoder.setComputePipelineState(initBinOffsetsPipeline)
+        encoder.setBuffer(prefixSum, offset: 0, index: 0)
+        encoder.setBuffer(binOffsets, offset: 0, index: 1)
+        encoder.setBytes(&binCountVar, length: MemoryLayout<UInt32>.size, index: 2)
 
-            let copyThreadgroups = (binCount + 255) / 256
-            encoder.dispatchThreadgroups(
-                MTLSize(width: copyThreadgroups, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-            )
-            encoder.endEncoding()
+        let copyThreadgroups = (binCount + 255) / 256
+        encoder.dispatchThreadgroups(
+            MTLSize(width: copyThreadgroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+
+        // Pass 5: Scatter indices to sorted positions (uses cached bin indices)
+        encoder.setComputePipelineState(shouldFilterEditingState ? scatterPipeline : scatterNoEditPipeline)
+        encoder.setBuffer(cachedBins, offset: 0, index: 0)
+        encoder.setBuffer(binOffsets, offset: 0, index: 1)
+        encoder.setBuffer(outputBuffer, offset: 0, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<CountingSortParams>.size, index: 3)
+        if shouldFilterEditingState, let editStateBuffer {
+            encoder.setBuffer(editStateBuffer, offset: 0, index: 4)
         }
 
-        // Pass 5: Scatter indices to sorted positions (uses cached bin indices - no depth recomputation!)
-        if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            encoder.label = "CountingSort Scatter"
-            encoder.setComputePipelineState(shouldFilterEditingState ? scatterPipeline : scatterNoEditPipeline)
-            encoder.setBuffer(cachedBins, offset: 0, index: 0)   // Use cached bin indices
-            encoder.setBuffer(binOffsets, offset: 0, index: 1)
-            encoder.setBuffer(outputBuffer, offset: 0, index: 2)
-            encoder.setBytes(&params, length: MemoryLayout<CountingSortParams>.size, index: 3)
-            if shouldFilterEditingState, let editStateBuffer {
-                encoder.setBuffer(editStateBuffer, offset: 0, index: 4)
-            }
-
-            encoder.dispatchThreadgroups(
-                MTLSize(width: threadgroups, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1)
-            )
-            encoder.endEncoding()
-        }
+        encoder.dispatchThreadgroups(
+            MTLSize(width: threadgroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1)
+        )
     }
 
     /// Clears cached depth bounds (call when splats change)

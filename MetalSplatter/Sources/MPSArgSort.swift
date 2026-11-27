@@ -43,6 +43,7 @@ public class MPSArgSort {
         output: any MTLBuffer,
         count: Int
     ) throws {
+        guard count > 0 else { return }
         try autoreleasepool {
             guard let commandBuffer = commandQueue.makeCommandBuffer() else {
                 throw SortError.failedToCreateCommandBuffer
@@ -51,7 +52,7 @@ public class MPSArgSort {
                        input: input,
                        output: output,
                        count: count,
-                       waitUntilCompleted: true)
+                       waitUntilCompleted: false)
             commandBuffer.commit()
             commandBuffer.waitUntilCompleted()
             if commandBuffer.status != .completed {
@@ -66,6 +67,7 @@ public class MPSArgSort {
         output: any MTLBuffer,
         count: Int
     ) {
+        guard count > 0 else { return }
         encodeImpl(commandBuffer: commandBuffer,
                    input: input,
                    output: output,

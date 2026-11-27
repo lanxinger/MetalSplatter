@@ -39,6 +39,7 @@ extension PLYHeader {
         let headerString = String(decoding: headerData, as: UTF8.self)
         var parseError: Swift.Error?
         var header: PLYHeader?
+        var pendingComments: [String] = []
         headerString.enumerateLines { (rawHeaderLine, stop: inout Bool) in
             // Trailing whitespace ("end_header ", "format ... 1.0 ") doesn't change a line.
             var headerLine = rawHeaderLine
@@ -54,9 +55,14 @@ extension PLYHeader {
                 case .ply, .obj_info:
                     return
                 case .comment:
-                    // Capture comment text (everything after "comment ")
-                    let text = String(headerLine.dropFirst("comment".count)).trimmingCharacters(in: .whitespaces)
-                    header?.comments.append(text)
+                    // Capture comment text (everything after leading whitespace + "comment")
+                    let trimmedLeading = headerLine.drop { $0.isWhitespace }
+                    let text = String(trimmedLeading.dropFirst("comment".count)).trimmingCharacters(in: .whitespaces)
+                    if header != nil {
+                        header?.comments.append(text)
+                    } else {
+                        pendingComments.append(text)
+                    }
                     return
                 case .format:
                     guard header == nil else {
@@ -69,7 +75,8 @@ extension PLYHeader {
                     guard let format = PLYHeader.Format(rawValue: String(match.format)) else {
                         throw ASCIIDecodeError.headerInvalidFileFormatType(String(match.format))
                     }
-                    header = PLYHeader(format: format, version: String(match.version), elements: [])
+                    header = PLYHeader(format: format, version: String(match.version), elements: [], comments: pendingComments)
+                    pendingComments.removeAll()
                 case .element:
                     guard header != nil else {
                         throw ASCIIDecodeError.headerUnexpectedKeyword(keyword.rawValue)

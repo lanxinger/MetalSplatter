@@ -32,9 +32,9 @@ kernel void initializeFragmentStore(imageblock<FragmentValues, imageblock_layout
 inline FragmentIn multiStageSplatVertex(uint vertexID,
                                         uint instanceID,
                                         ushort amplificationID,
-                                        constant Splat* splatArray,
+                                        const device Splat* splatArray,
                                         constant UniformsArray &uniformsArray,
-                                        constant int32_t* sortedIndices,
+                                        const device int32_t* sortedIndices,
                                         const device uchar *editStates,
                                         const device ushort *transformIndices,
                                         const device float4x4 *transformPalette) {
@@ -42,28 +42,14 @@ inline FragmentIn multiStageSplatVertex(uint vertexID,
 
     uint logicalSplatID = instanceID * uniforms.indexedSplatCount + (vertexID / 4);
     if (logicalSplatID >= uniforms.splatCount) {
-        FragmentIn out;
-        out.position = float4(1, 1, 0, 1);
-        out.relativePosition = half2(0);
-        out.color = half4(0);
-        out.lodBand = 0;
-        out.debugFlags = 0;
-        out.splatID = 0;
-        return out;
+        return culledFragment(0);
     }
 
     // Use sorted index to access splat in depth-sorted order
     uint actualSplatID = uint(sortedIndices[logicalSplatID]);
     // Defensive check for transient stale/corrupt sorted indices.
     if (actualSplatID >= uniforms.totalSplatCount) {
-        FragmentIn out;
-        out.position = float4(1, 1, 0, 1);
-        out.relativePosition = half2(0);
-        out.color = half4(0);
-        out.lodBand = 0;
-        out.debugFlags = 0;
-        out.splatID = 0;
-        return out;
+        return culledFragment(0);
     }
     Splat splat = splatArray[actualSplatID];
 
@@ -79,9 +65,9 @@ inline FragmentIn multiStageSplatVertex(uint vertexID,
 vertex FragmentIn multiStageSplatVertexShader(uint vertexID [[vertex_id]],
                                               uint instanceID [[instance_id]],
                                               ushort amplificationID [[amplification_id]],
-                                              constant Splat* splatArray [[ buffer(BufferIndexSplat) ]],
+                                              const device Splat* splatArray [[ buffer(BufferIndexSplat) ]],
                                               constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]],
-                                              constant int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]]) {
+                                              const device int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]]) {
     return multiStageSplatVertex(vertexID,
                                  instanceID,
                                  amplificationID,
@@ -96,9 +82,9 @@ vertex FragmentIn multiStageSplatVertexShader(uint vertexID [[vertex_id]],
 vertex FragmentIn multiStageSplatVertexShaderEditing(uint vertexID [[vertex_id]],
                                                      uint instanceID [[instance_id]],
                                                      ushort amplificationID [[amplification_id]],
-                                                     constant Splat* splatArray [[ buffer(BufferIndexSplat) ]],
+                                                     const device Splat* splatArray [[ buffer(BufferIndexSplat) ]],
                                                      constant UniformsArray & uniformsArray [[ buffer(BufferIndexUniforms) ]],
-                                                     constant int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
+                                                     const device int32_t* sortedIndices [[ buffer(BufferIndexSortedIndices) ]],
                                                      const device uchar *editStates [[ buffer(BufferIndexEditState) ]],
                                                      const device ushort *transformIndices [[ buffer(BufferIndexTransformIndex) ]],
                                                      const device float4x4 *transformPalette [[ buffer(BufferIndexTransformPalette) ]]) {
@@ -153,7 +139,7 @@ vertex FragmentIn postprocessVertexShader(uint vertexID [[vertex_id]]) {
 
 fragment FragmentOut postprocessFragmentShader(FragmentValues fragmentValues [[imageblock_data]]) {
     FragmentOut out;
-    out.depth = (fragmentValues.color.a == 0) ? 0 : fragmentValues.depth / fragmentValues.color.a;
+    out.depth = (fragmentValues.color.a <= half(1e-4)) ? 0.0f : saturate(fragmentValues.depth / float(fragmentValues.color.a));
     out.color = fragmentValues.color;
     return out;
 }

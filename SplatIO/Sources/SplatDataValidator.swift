@@ -197,13 +197,17 @@ public struct SplatDataValidator {
     
     /// Validates an array of points, collecting all errors before throwing
     public static func validatePoints(_ points: [SplatScenePoint], mode: ValidationMode = .lenient) throws {
+        guard !points.isEmpty else { return }
+
         var errors: [SplatValidationError] = []
         
         // Only sample a subset for performance on large datasets
         let sampleSize = min(points.count, 1000)
         let step = max(1, points.count / sampleSize)
+        var checkedCount = 0
         
         for i in stride(from: 0, to: points.count, by: step) {
+            checkedCount += 1
             do {
                 try validatePoint(points[i], mode: mode)
             } catch let error as SplatValidationError {
@@ -216,9 +220,9 @@ public struct SplatDataValidator {
             }
         }
         
-        // Only throw if error rate is very high
+        // Only throw if error rate across inspected samples exceeds threshold
         let errorThreshold: Float = mode == .safety ? 0.5 : (mode == .lenient ? 0.2 : 0.1)
-        let errorRate = Float(errors.count) / Float(sampleSize)
+        let errorRate = Float(errors.count) / Float(max(checkedCount, 1))
         if errorRate > errorThreshold {
             throw SplatValidationError.corruptedData("High validation error rate: \(Int(errorRate * 100))% of sampled points failed validation. First error: \(errors[0].localizedDescription)")
         }
@@ -228,11 +232,7 @@ public struct SplatDataValidator {
     
     /// Validates that data access is within bounds
     public static func validateDataBounds(data: Data, offset: Int, size: Int) throws {
-        guard offset >= 0 else {
-            throw SplatValidationError.dataOutOfBounds(offset: offset, size: size, available: data.count)
-        }
-        
-        guard offset + size <= data.count else {
+        guard offset >= 0, size >= 0, offset <= data.count, size <= data.count - offset else {
             throw SplatValidationError.dataOutOfBounds(offset: offset, size: size, available: data.count)
         }
     }
@@ -243,7 +243,7 @@ public struct SplatDataValidator {
         try validateDataBounds(data: data, offset: offset, size: size)
         
         return data.withUnsafeBytes { bytes in
-            bytes.load(fromByteOffset: offset, as: T.self)
+            bytes.loadUnaligned(fromByteOffset: offset, as: T.self)
         }
     }
 }

@@ -4,8 +4,8 @@
 // kDivisionEpsilon is defined in ShaderCommon.h (via SplatProcessing.h)
 
 float3 calcCovariance2D(float3 viewPos,
-                        packed_half3 cov3Da,
-                        packed_half3 cov3Db,
+                        float3 cov3Da,
+                        float3 cov3Db,
                         float4x4 viewMatrix,
                         float focalX,
                         float focalY,
@@ -63,50 +63,28 @@ void decomposeCovariance(float3 cov2D, thread float2 &v1, thread float2 &v2) {
     float a = cov2D.x;
     float b = cov2D.y;
     float d = cov2D.z;
-    float det = a * d - b * b; // matrix is symmetric, so "c" is same as "b"
-    float trace = a + d;
+    float mean = 0.5f * (a + d);
+    // Compute discriminant directly as 0.25*(a-d)^2 + b^2: strictly >= 0 and avoids cancellation
+    float halfDiff = 0.5f * (a - d);
+    float dist = fast::sqrt(halfDiff * halfDiff + b * b);
 
-    float mean = 0.5 * trace;
-    // Use fast square root for performance improvement with SIMD optimization
-    float meanSquared = mean * mean;
-    float dist = max(0.1f, fast::sqrt(meanSquared - det)); // based on https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/main/cuda_rasterizer/forward.cu
-
-    // Eigenvalues computed with SIMD-friendly operations
-    float lambda1 = mean + dist;
-    float lambda2 = mean - dist;
+    float lambda1 = max(0.0f, mean + dist);
+    float lambda2 = max(0.0f, mean - dist);
 
     float2 eigenvector1;
-    if (b == 0) {
-        eigenvector1 = (a > d) ? float2(1, 0) : float2(0, 1);
+    if (b == 0.0f) {
+        eigenvector1 = (a >= d) ? float2(1.0f, 0.0f) : float2(0.0f, 1.0f);
     } else {
-        // Optimized normalization using fast inverse square root
         float2 unnormalized = float2(b, d - lambda2);
-        float invLength = fast::rsqrt(dot(unnormalized, unnormalized));
-        eigenvector1 = unnormalized * invLength;
+        float lenSq = dot(unnormalized, unnormalized);
+        eigenvector1 = (lenSq > 1e-24f) ? (unnormalized * fast::rsqrt(lenSq)) : float2(1.0f, 0.0f);
     }
 
-    // Gaussian axes are orthogonal - SIMD-optimized computation
+    // Gaussian axes are orthogonal
     float2 eigenvector2 = float2(eigenvector1.y, -eigenvector1.x);
 
-    // Use fast square root for eigenvector scaling with SIMD operations
-    float2 sqrtLambdas = float2(fast::sqrt(lambda1), fast::sqrt(lambda2));
-    v1 = eigenvector1 * sqrtLambdas.x;
-    v2 = eigenvector2 * sqrtLambdas.y;
-}
-
-static inline FragmentIn culledFragment(uint splatID) {
-    FragmentIn out;
-    out.position = float4(1, 1, 0, 1);
-    out.relativePosition = half2(0);
-    out.color = half4(0);
-    out.lodBand = 0;
-    out.debugFlags = 0;
-    out.splatID = splatID;
-    out.viewCenter = float3(0);
-    out.viewNormal = float3(0);
-    out.viewTangentU = float3(0);
-    out.viewTangentV = float3(0);
-    return out;
+    v1 = eigenvector1 * fast::sqrt(lambda1);
+    v2 = eigenvector2 * fast::sqrt(lambda2);
 }
 
 // SplatRenderer.colorGrade, which is defined on display values. Colour stays above 1 as it does
@@ -114,7 +92,7 @@ static inline FragmentIn culledFragment(uint splatID) {
 inline half4 gradedSplatColor(half4 color, Uniforms uniforms) {
     float3 graded = max(uniforms.colorGradeMatrix * float3(color.rgb) + uniforms.colorGradeOffset, 0.0f);
     return half4(half3(graded),
-                 min(color.a * half(uniforms.colorGradeOpacityScale), half(1.0)));
+                 min(color.a * half(uniforms.colorGradeOpacityScale), half(1.5625)));
 }
 
 static FragmentIn splatVertexInternal(Splat splat,
@@ -143,11 +121,10 @@ static FragmentIn splatVertexInternal(Splat splat,
         return culledFragment(splatID);
     }
 
-    // Optimized matrix multiplication with memory-coalesced access pattern
-    // Load position components into SIMD-friendly variables for better memory access
+    // Load position and 3D covariance in float precision (avoids half round-trip under edit transforms)
     float3 splatPos = float3(splat.position);
-    packed_half3 covA = splat.covA;
-    packed_half3 covB = splat.covB;
+    float3 covA = float3(splat.covA);
+    float3 covB = float3(splat.covB);
 
     uint transformIndex = 0u;
     if (transformIndices != nullptr) {
@@ -165,25 +142,25 @@ static FragmentIn splatVertexInternal(Splat splat,
             covA.z, covB.y, covB.z
         );
         float3x3 transformedCovariance = transform3x3 * covariance3D * transpose(transform3x3);
-        covA = packed_half3(half(transformedCovariance[0][0]),
-                            half(transformedCovariance[0][1]),
-                            half(transformedCovariance[0][2]));
-        covB = packed_half3(half(transformedCovariance[1][1]),
-                            half(transformedCovariance[1][2]),
-                            half(transformedCovariance[2][2]));
+        covA = float3(transformedCovariance[0][0],
+                      transformedCovariance[0][1],
+                      transformedCovariance[0][2]);
+        covB = float3(transformedCovariance[1][1],
+                      transformedCovariance[1][2],
+                      transformedCovariance[2][2]);
     }
 
-    // Pre-load matrix rows for coalesced access
-    float3 viewMatrixRow0 = uniforms.viewMatrix[0].xyz;
-    float3 viewMatrixRow1 = uniforms.viewMatrix[1].xyz;
-    float3 viewMatrixRow2 = uniforms.viewMatrix[2].xyz;
-    float3 viewMatrixRow3 = uniforms.viewMatrix[3].xyz;
+    // Pre-load matrix columns for coalesced access
+    float3 viewMatrixCol0 = uniforms.viewMatrix[0].xyz;
+    float3 viewMatrixCol1 = uniforms.viewMatrix[1].xyz;
+    float3 viewMatrixCol2 = uniforms.viewMatrix[2].xyz;
+    float3 viewMatrixCol3 = uniforms.viewMatrix[3].xyz;
 
     // SIMD-optimized matrix multiplication
-    float3 viewPosition3 = viewMatrixRow0 * splatPos.x +
-                          viewMatrixRow1 * splatPos.y +
-                          viewMatrixRow2 * splatPos.z +
-                          viewMatrixRow3;
+    float3 viewPosition3 = viewMatrixCol0 * splatPos.x +
+                           viewMatrixCol1 * splatPos.y +
+                           viewMatrixCol2 * splatPos.z +
+                           viewMatrixCol3;
 
     // Early exit for splats behind camera
     if (viewPosition3.z >= 0.0) {
@@ -193,13 +170,12 @@ static FragmentIn splatVertexInternal(Splat splat,
     // Optimized projection matrix multiplication
     float4 projectedCenter = uniforms.projectionMatrix * float4(viewPosition3, 1.0);
 
-    // Optimized frustum culling with single bounds calculation
     // Guard against division by zero
     float safeW = (abs(projectedCenter.w) < kDivisionEpsilon) ? copysign(kDivisionEpsilon, projectedCenter.w) : projectedCenter.w;
     float invW = fast::divide(1.0f, safeW);
     float3 ndc = projectedCenter.xyz * invW;
-    // Combined frustum check: depth + XY bounds in one condition
-    if (ndc.z > 1.0f || any(abs(ndc.xy) > 1.2f)) {
+    // Combined frustum check: near/far depth + XY bounds in one condition
+    if (ndc.z < 0.0f || ndc.z > 1.0f || any(abs(ndc.xy) > 1.2f)) {
         return culledFragment(splatID);
     }
 
@@ -218,75 +194,19 @@ static FragmentIn splatVertexInternal(Splat splat,
     decomposeCovariance(cov2D, axis1, axis2);
 
     // Screen-space LOD culling - cull sub-pixel splats
-    float pixelRadius = max(length(axis1 + axis2), length(axis1 - axis2)) * kBoundsRadius;
+    // Since axis1 and axis2 are orthogonal, |axis1 ± axis2| == sqrt(|axis1|^2 + |axis2|^2)
+    float pixelRadius = fast::sqrt(dot(axis1, axis1) + dot(axis2, axis2)) * float(kBoundsRadius);
     if (pixelRadius < 0.5f) {
         return culledFragment(splatID);
     }
 
-    // 2DGS: extract splat normal from 3D covariance for future ray-splat intersection.
-    // For 2DGS splats (rank-2 covariance), the normal is the null-space direction.
-    // We find it via the cofactor matrix of the view-space covariance.
-    if (use2DGS) {
-        // Transform covariance to view space: W * Vrk * W^T
-        float3x3 Vrk = float3x3(
-            covA.x, covA.y, covA.z,
-            covA.y, covB.x, covB.y,
-            covA.z, covB.y, covB.z
-        );
-        float3x3 W = float3x3(uniforms.viewMatrix[0].xyz,
-                               uniforms.viewMatrix[1].xyz,
-                               uniforms.viewMatrix[2].xyz);
-        float3x3 covView = W * Vrk * transpose(W);
-
-        // Cofactor rows — for a rank-2 matrix, the cofactor with largest norm
-        // gives the null-space direction (splat normal).
-        float3 c0 = float3(covView[1][1]*covView[2][2] - covView[1][2]*covView[1][2],
-                            covView[0][2]*covView[1][2] - covView[0][1]*covView[2][2],
-                            covView[0][1]*covView[1][2] - covView[0][2]*covView[1][1]);
-        float3 c1 = float3(covView[0][2]*covView[1][2] - covView[0][1]*covView[2][2],
-                            covView[0][0]*covView[2][2] - covView[0][2]*covView[0][2],
-                            covView[0][1]*covView[0][2] - covView[0][0]*covView[1][2]);
-        float3 c2 = float3(covView[0][1]*covView[1][2] - covView[0][2]*covView[1][1],
-                            covView[0][1]*covView[0][2] - covView[0][0]*covView[1][2],
-                            covView[0][0]*covView[1][1] - covView[0][1]*covView[0][1]);
-
-        float n0 = dot(c0, c0), n1 = dot(c1, c1), n2 = dot(c2, c2);
-        float3 normal_view;
-        if (n0 >= n1 && n0 >= n2) {
-            normal_view = c0 * fast::rsqrt(max(n0, 1e-12f));
-        } else if (n1 >= n2) {
-            normal_view = c1 * fast::rsqrt(max(n1, 1e-12f));
-        } else {
-            normal_view = c2 * fast::rsqrt(max(n2, 1e-12f));
-        }
-
-        // Ensure normal faces the camera (view space: camera looks along -Z)
-        if (normal_view.z > 0.0f) normal_view = -normal_view;
-
-        out.viewCenter = viewPosition3;
-        out.viewNormal = normal_view;
-        out.viewTangentU = float3(0);  // Reserved for future ray-splat intersection
-        out.viewTangentV = float3(0);
-    } else {
-        out.viewCenter = float3(0);
-        out.viewNormal = float3(0);
-        out.viewTangentU = float3(0);
-        out.viewTangentV = float3(0);
-    }
-
-    // Pre-compute lookup table data for better cache utilization
+    // Quad corner coordinates
     const half2 relativeCoordinatesArray[] = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } };
     half2 relativeCoordinates = relativeCoordinatesArray[relativeVertexIndex];
 
-    // Pre-compute screen size as half2 to avoid repeated conversions
-    half2 screenSizeFloat = half2(uniforms.screenSize);
-
-    // SIMD-optimized delta calculation with coalesced memory access
-    half2 axisContribution1 = relativeCoordinates.x * half2(axis1);
-    half2 axisContribution2 = relativeCoordinates.y * half2(axis2);
-    half2 totalAxisContribution = axisContribution1 + axisContribution2;
-
-    half2 projectedScreenDelta = totalAxisContribution * half(axisScale) * (2.0h * kBoundsRadius) / screenSizeFloat;
+    // Compute quad screen delta in float2 to prevent half overflow for close splats and quantization on >2048px displays
+    float2 totalAxisContribution = float(relativeCoordinates.x) * axis1 + float(relativeCoordinates.y) * axis2;
+    float2 projectedScreenDelta = totalAxisContribution * (axisScale * 2.0f * float(kBoundsRadius)) / float2(uniforms.screenSize);
 
     out.position = float4(projectedCenter.x + projectedScreenDelta.x * projectedCenter.w,
                           projectedCenter.y + projectedScreenDelta.y * projectedCenter.w,
@@ -447,8 +367,8 @@ fragment float4 ar_background_fragment(ARBackgroundVertexOut in [[stage_in]],
                                                capturedImageTextureCbCr.sample(colorSampler, in.texCoord).rg, 
                                                1.0);
     
-    // Apply gamma correction for better color representation
-    color.rgb = pow(color.rgb, 2.2);
+    // Clamp to [0, 1] before gamma curve to prevent pow(negative, 2.2) -> NaN
+    color.rgb = pow(saturate(color.rgb), 2.2f);
     
     return color;
 }
@@ -487,8 +407,8 @@ fragment float4 ar_composition_fragment(ARCompositionVertexOut in [[stage_in]],
     float4 background = backgroundTexture.sample(textureSampler, in.texCoord);
     float4 content = contentTexture.sample(textureSampler, in.texCoord);
     
-    // Proper alpha blending: content over background
-    float3 finalColor = mix(background.rgb, content.rgb, content.a);
+    // Premultiplied alpha blending: content over background
+    float3 finalColor = content.rgb + background.rgb * (1.0f - content.a);
     
     return float4(finalColor, 1.0);
 }

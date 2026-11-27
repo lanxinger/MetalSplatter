@@ -346,9 +346,6 @@ using advanced_atomics::parallel_merge_chunks;
 using advanced_atomics::atomic_heap_bubble_up;
 using advanced_atomics::atomic_heap_bubble_down;
 
-// Constant redefined at global scope (using declarations don't work for constants in Metal)
-constant uint SCATTER_THREADGROUP_SIZE = 256;
-
 // =============================================================================
 // MARK: - Key Building Kernel
 // =============================================================================
@@ -358,7 +355,7 @@ constant uint SCATTER_THREADGROUP_SIZE = 256;
 // Inverts for DESCENDING order (back-to-front) to match other sort paths
 
 kernel void build_sorting_keys(
-    constant Splat *splats [[buffer(0)]],
+    const device Splat *splats [[buffer(0)]],
     device SortingKey *keys [[buffer(1)]],
     constant float3 &cameraPosition [[buffer(2)]],
     constant float3 &cameraForward [[buffer(3)]],
@@ -494,7 +491,7 @@ kernel void prefix_sum_buckets(
 // Must run with THREADGROUP_SIZE threads per threadgroup (e.g., 256)
 // Stores counts to tg_bucket_counts[threadgroup_id * 256 + bucket]
 kernel void scatter_count_per_threadgroup(
-    constant SortingKey *input_keys [[buffer(0)]],
+    const device SortingKey *input_keys [[buffer(0)]],
     device uint *tg_bucket_counts [[buffer(1)]],  // [num_threadgroups * 256] bucket counts per TG
     constant uint &count [[buffer(2)]],
     constant uint &byte_index [[buffer(3)]],
@@ -530,9 +527,9 @@ kernel void scatter_count_per_threadgroup(
 // For each bucket, computes prefix sum of counts across threadgroups in TG-ID order
 // Output: tg_bucket_offsets[tg * 256 + bucket] = starting position for that (tg, bucket) pair
 kernel void compute_scatter_offsets(
-    constant uint *global_bucket_offsets [[buffer(0)]],  // 256 buckets (from histogram prefix sum)
-    constant uint *tg_bucket_counts [[buffer(1)]],       // [num_threadgroups * 256] counts
-    device uint *tg_bucket_offsets [[buffer(2)]],        // [num_threadgroups * 256] output offsets
+    const device uint *global_bucket_offsets [[buffer(0)]],  // 256 buckets (from histogram prefix sum)
+    const device uint *tg_bucket_counts [[buffer(1)]],       // [num_threadgroups * 256] counts
+    device uint *tg_bucket_offsets [[buffer(2)]],            // [num_threadgroups * 256] output offsets
     constant uint &num_threadgroups [[buffer(3)]],
     uint tid [[thread_position_in_grid]]
 ) {
@@ -551,30 +548,23 @@ kernel void compute_scatter_offsets(
     }
 }
 
-// Phase 2: Write elements to output in stable order
-// Each thread computes its rank within its threadgroup's bucket, then writes deterministically
+// Phase 3: Write elements to output in stable order
+// Caches each thread's bucket in threadgroup memory (eliminating 256x global device reads per pass)
 kernel void scatter_write_stable(
-    constant SortingKey *input_keys [[buffer(0)]],
+    const device SortingKey *input_keys [[buffer(0)]],
     device SortingKey *output_keys [[buffer(1)]],
-    constant uint *tg_bucket_offsets [[buffer(2)]],  // [num_threadgroups * 256] block starts
+    const device uint *tg_bucket_offsets [[buffer(2)]],  // [num_threadgroups * 256] block starts
     constant uint &count [[buffer(3)]],
     constant uint &byte_index [[buffer(4)]],
     uint gid [[thread_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]],
-    threadgroup uint *local_counts [[threadgroup(0)]],  // 256 uints for bucket counts
-    threadgroup uint *local_prefix [[threadgroup(1)]]   // 256 uints for prefix sums
+    threadgroup uint *local_buckets [[threadgroup(0)]],  // 256 uints: cached bucket per lane (0xFFFFFFFF if out of range)
+    threadgroup uint *local_prefix [[threadgroup(1)]]    // Kept for caller threadgroup buffer binding compatibility
 ) {
-    // Initialize shared memory
-    if (tid < 256) {
-        local_counts[tid] = 0;
-        local_prefix[tid] = 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Determine this thread's bucket
+    // Determine this thread's bucket with a single coalesced global read
     bool has_element = gid < count;
-    uint my_bucket = 0;
+    uint my_bucket = 0xFFFFFFFFu;
     SortingKey my_key;
     if (has_element) {
         my_key = input_keys[gid];
@@ -582,23 +572,20 @@ kernel void scatter_write_stable(
         my_bucket = (key_bits >> (byte_index * 8)) & 0xFF;
     }
 
-    // Compute local rank within bucket using sequential scan
-    // This is O(threadgroup_size) per thread but guarantees stability
-    // For each element, count how many earlier elements in this threadgroup have the same bucket
+    if (tid < 256) {
+        local_buckets[tid] = my_bucket;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Compute local rank within bucket from fast threadgroup memory (zero extra global memory reads)
     uint my_local_rank = 0;
     if (has_element) {
         for (uint i = 0; i < tid; i++) {
-            uint other_gid = tgid * SCATTER_THREADGROUP_SIZE + i;
-            if (other_gid < count) {
-                uint other_bits = as_type<uint>(input_keys[other_gid].depth);
-                uint other_bucket = (other_bits >> (byte_index * 8)) & 0xFF;
-                if (other_bucket == my_bucket) {
-                    my_local_rank++;
-                }
+            if (local_buckets[i] == my_bucket) {
+                my_local_rank++;
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Write to output at deterministic position
     if (has_element) {

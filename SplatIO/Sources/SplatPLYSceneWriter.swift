@@ -10,6 +10,7 @@ public class SplatPLYSceneWriter: SplatSceneWriter {
         case notStarted
         case cannotWriteAfterClose
         case unexpectedPoints
+        case invalidPointCount(Int)
     }
 
     public enum Constants {
@@ -50,9 +51,12 @@ public class SplatPLYSceneWriter: SplatSceneWriter {
         guard elementMapping == nil else {
             throw Error.alreadyStarted
         }
+        guard let validPointCount = UInt32(exactly: pointCount) else {
+            throw Error.invalidPointCount(pointCount)
+        }
 
         let elementMapping = ElementOutputMapping(sphericalHarmonicDegree: sphericalHarmonicDegree)
-        let header = elementMapping.createHeader(format: binary ? .binaryLittleEndian : .ascii, pointCount: pointCount)
+        let header = elementMapping.createHeader(format: binary ? .binaryLittleEndian : .ascii, pointCount: validPointCount)
         try plyWriter.write(header)
 
         self.totalPointCount = pointCount
@@ -97,11 +101,12 @@ private struct ElementOutputMapping {
         case 1: 3
         case 2: 3 + 5
         case 3: 3 + 5 + 7
+        case 4: 3 + 5 + 7 + 9
         default: 0
         }
     }
 
-    func createHeader(format: PLYHeader.Format, pointCount: Int) -> PLYHeader {
+    func createHeader(format: PLYHeader.Format, pointCount: UInt32) -> PLYHeader {
         var properties: [PLYHeader.Property] = []
 
         let appendProperty = { (name: String, type: PLYHeader.PrimitivePropertyType) in
@@ -132,7 +137,7 @@ private struct ElementOutputMapping {
         appendProperty(SplatPLYConstants.PropertyName.rotation3Name, .float32)
 
         let element = PLYHeader.Element(name: SplatPLYConstants.ElementName.point.rawValue,
-                                        count: UInt32(pointCount),
+                                        count: pointCount,
                                         properties: properties)
         return PLYHeader(format: format, version: "1.0", elements: [ element ])
     }
@@ -192,8 +197,8 @@ fileprivate extension PLYElement {
         appendProperty(point.rotation.imag.y)
         appendProperty(point.rotation.imag.z)
 
-        if propertyCount > properties.count {
-            properties = properties.dropLast(properties.count - propertyCount)
+        if propertyCount < properties.count {
+            properties.removeLast(properties.count - propertyCount)
         }
     }
 }

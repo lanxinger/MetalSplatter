@@ -30,4 +30,28 @@ final class DataConvertibleTests: XCTestCase {
         XCTAssert(arrayB.count == Self.floatValuesCount)
         XCTAssertEqual(arrayB[arrayB.count-1], Self.floatValue)
     }
+
+    func testAppendIntegerAndFloatArrays() {
+        let ints: [UInt32] = [0x01020304, 0xAABBCCDD, 0x11223344]
+        var leIntData = Data()
+        UInt32.append(ints, to: &leIntData, bigEndian: false)
+        XCTAssertEqual(leIntData.count, ints.count * UInt32.byteWidth)
+        XCTAssertEqual(UInt32.array(leIntData, count: ints.count, bigEndian: false), ints)
+
+        var beIntData = Data()
+        UInt32.append(ints, to: &beIntData, bigEndian: true)
+        XCTAssertEqual(beIntData.count, ints.count * UInt32.byteWidth)
+        XCTAssertEqual(UInt32.array(beIntData, count: ints.count, bigEndian: true), ints)
+
+        let floats: [Float] = [1.5, -42.17, 0.0, 12345.625]
+        var leFloatData = Data()
+        Float.append(floats, to: &leFloatData, bigEndian: false)
+        XCTAssertEqual(leFloatData.count, floats.count * Float.byteWidth)
+        XCTAssertEqual(Float.array(leFloatData, count: floats.count, bigEndian: false), floats)
+
+        var beFloatData = Data()
+        Float.append(floats, to: &beFloatData, bigEndian: true)
+        XCTAssertEqual(beFloatData.count, floats.count * Float.byteWidth)
+        XCTAssertEqual(Float.array(beFloatData, count: floats.count, bigEndian: true), floats)
+    }
 }

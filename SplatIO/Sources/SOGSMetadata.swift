@@ -286,13 +286,17 @@ public struct SOGSIterator {
         let labelPixel = WebPDecoder.getPixelUInt8(from: labels, x: x, y: y)
         let t = SIMD2<Int>(Int(labelPixel.x), Int(labelPixel.y))  // Direct integer access
         let n = t.x + t.y * 256  // Same as (t.x + (t.y << 8))
-        let u = (n % 64) * 15
+        let coeffsPerEntry = centroids.width / 64
+        guard coeffsPerEntry > 0 else { return [] }
+        let u = (n % 64) * coeffsPerEntry
         let v = n / 64
+        guard v < centroids.height else { return [] }
         
         var shCoeffs: [SIMD3<Float>] = []
+        shCoeffs.reserveCapacity(coeffsPerEntry)
         
-        // Read 15 consecutive texels from the centroids texture (keep float for interpolation)
-        for i in 0..<15 {
+        // Read consecutive texels from the centroids texture (keep float for interpolation)
+        for i in 0..<coeffsPerEntry {
             let centroidPixel = WebPDecoder.getPixelFloat(from: centroids, x: u + i, y: v)
             let coeff = SIMD3<Float>(
                 lerp(mins, maxs, centroidPixel.x),

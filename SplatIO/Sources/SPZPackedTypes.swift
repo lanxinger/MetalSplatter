@@ -54,15 +54,16 @@ struct PackedGaussiansHeader {
         // Validate bounds for header data access
         try SplatDataValidator.validateDataBounds(data: data, offset: 0, size: PackedGaussiansHeader.size)
         
-        // Safely load UInt32 values using copyBytes to avoid alignment issues
+        // Safely load UInt32 values using copyBytes to avoid alignment issues (slice-safe)
+        let base = data.startIndex
         _ = withUnsafeMutableBytes(of: &magic) { ptr in
-            data[0..<4].copyBytes(to: ptr)
+            data[base..<(base + 4)].copyBytes(to: ptr)
         }
         _ = withUnsafeMutableBytes(of: &version) { ptr in
-            data[4..<8].copyBytes(to: ptr)
+            data[(base + 4)..<(base + 8)].copyBytes(to: ptr)
         }
         _ = withUnsafeMutableBytes(of: &numPoints) { ptr in
-            data[8..<12].copyBytes(to: ptr)
+            data[(base + 8)..<(base + 12)].copyBytes(to: ptr)
         }
         
         // Validate magic number
@@ -75,10 +76,10 @@ struct PackedGaussiansHeader {
             throw SplatFileFormatError.unsupportedVersion
         }
         
-        shDegree = data[12]
-        fractionalBits = data[13]
-        flags = data[14]
-        reserved = data[15]
+        shDegree = data[base + 12]
+        fractionalBits = data[base + 13]
+        flags = data[base + 14]
+        reserved = data[base + 15]
         
         // Validate reasonable values
         guard shDegree <= 4 else {
@@ -126,10 +127,11 @@ private struct NgspV4Header {
         }
 
         numPoints = try data.readLittleEndianUInt32(at: 8)
-        shDegree = data[12]
-        fractionalBits = data[13]
-        flags = data[14]
-        numStreams = data[15]
+        let base = data.startIndex
+        shDegree = data[base + 12]
+        fractionalBits = data[base + 13]
+        flags = data[base + 14]
+        numStreams = data[base + 15]
         tocByteOffset = try data.readLittleEndianUInt32(at: 16)
 
         guard shDegree <= 4 else {
@@ -799,7 +801,9 @@ struct PackedGaussians {
         let numPoints = Int(header.numPoints)
         // nianticlabs/spz bound: positions take 9 bytes per point and no stream compresses past
         // 1024:1, so a larger count can't be genuine. Checked before sizing any stream.
-        guard numPoints > 0, numPoints <= data.count.multipliedReportingOverflow(by: 1024).partialValue / 9 else {
+        let (maxBytes, overflow) = data.count.multipliedReportingOverflow(by: 1024)
+        let maxPlausiblePoints = overflow ? (Int.max / 9) : (maxBytes / 9)
+        guard numPoints > 0, numPoints <= maxPlausiblePoints else {
             throw SplatFileFormatError.invalidData
         }
 
@@ -933,6 +937,9 @@ func zstdCompressed(_ data: Data, compressionLevel: Int32) throws -> [UInt8] {
     guard !data.isEmpty else { return [] }
 
     let bound = zstdCompressBoundRaw(data.count)
+    guard zstdIsErrorRaw(bound) == 0, bound >= 0 else {
+        throw SplatFileFormatError.compressionError
+    }
     var output = [UInt8](repeating: 0, count: bound)
     let result = output.withUnsafeMutableBytes { outputBuffer in
         data.withUnsafeBytes { inputBuffer in
@@ -985,22 +992,24 @@ private let zstdContentSizeError = UInt64.max - 1
 
 private extension Data {
     func readLittleEndianUInt32(at offset: Int) throws -> UInt32 {
-        guard offset >= 0, offset + 4 <= count else {
+        guard offset >= 0, offset <= count - 4 else {
             throw SplatFileFormatError.invalidData
         }
-        return UInt32(self[offset])
-            | (UInt32(self[offset + 1]) << 8)
-            | (UInt32(self[offset + 2]) << 16)
-            | (UInt32(self[offset + 3]) << 24)
+        let base = startIndex + offset
+        return UInt32(self[base])
+            | (UInt32(self[base + 1]) << 8)
+            | (UInt32(self[base + 2]) << 16)
+            | (UInt32(self[base + 3]) << 24)
     }
 
     func readLittleEndianUInt64(at offset: Int) throws -> UInt64 {
-        guard offset >= 0, offset + 8 <= count else {
+        guard offset >= 0, offset <= count - 8 else {
             throw SplatFileFormatError.invalidData
         }
+        let base = startIndex + offset
         var value: UInt64 = 0
         for byteIndex in 0..<8 {
-            value |= UInt64(self[offset + byteIndex]) << UInt64(byteIndex * 8)
+            value |= UInt64(self[base + byteIndex]) << UInt64(byteIndex * 8)
         }
         return value
     }
@@ -1008,34 +1017,9 @@ private extension Data {
 
 /**
  * Utility function to convert a 16-bit half-precision float to a 32-bit float.
- * Uses Metal for hardware-accelerated conversion when available,
- * with a software fallback implementation for all platforms.
  */
 func float16ToFloat32(_ half: UInt16) -> Float {
-    // Software implementation for cross-platform compatibility
-    let sign = (half & 0x8000) != 0
-    let exponent = Int((half & 0x7C00) >> 10)
-    let mantissa = Int(half & 0x03FF)
-    
-    let signMul: Float = sign ? -1.0 : 1.0
-    
-    if exponent == 0 {
-        // Zero or denormalized
-        if mantissa == 0 {
-            return 0.0 * signMul
-        }
-        
-        // Denormalized
-        return signMul * pow(2.0, -14.0) * (Float(mantissa) / 1024.0)
-    }
-    
-    if exponent == 31 {
-        // Infinity or NaN
-        return mantissa != 0 ? Float.nan : Float.infinity * signMul
-    }
-    
-    // Normalized
-    return signMul * pow(2.0, Float(exponent - 15)) * (1.0 + Float(mantissa) / 1024.0)
+    FloatConversion.float16ToFloat32(half)
 }
 
 // MARK: - Coordinate System Support (matching Niantic reference)
@@ -1141,7 +1125,7 @@ public struct CoordinateConverter {
                 x * z,      // 20
                 1.0,        // 21
                 x * z,      // 22
-                y,          // 23
+                1.0,        // 23 (Y_4^{+4} ∝ x^4 - 6x^2y^2 + y^4, even in x, y, z)
             ]
         )
     }
@@ -1252,38 +1236,46 @@ func unpackQuaternionSmallestThreeUnsafe(_ result: inout simd_quatf, _ base: Uns
 }
 
 func packQuaternionSmallestThree(_ rotation: simd_quatf) -> [UInt8] {
+    let packed = packQuaternionSmallestThreeUInt32(rotation)
+    return [
+        UInt8(truncatingIfNeeded: packed),
+        UInt8(truncatingIfNeeded: packed >> 8),
+        UInt8(truncatingIfNeeded: packed >> 16),
+        UInt8(truncatingIfNeeded: packed >> 24),
+    ]
+}
+
+func packQuaternionSmallestThreeUInt32(_ rotation: simd_quatf) -> UInt32 {
     let rotationLength = simd_length(rotation.vector)
     let normalized = rotationLength.isFinite && rotationLength > 0
         ? rotation.normalized
         : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-    var components = [normalized.imag.x, normalized.imag.y, normalized.imag.z, normalized.real]
+    var components = SIMD4<Float>(normalized.imag.x, normalized.imag.y, normalized.imag.z, normalized.real)
 
     var largestIndex = 0
-    for index in 1..<components.count where abs(components[index]) > abs(components[largestIndex]) {
+    for index in 1..<4 where abs(components[index]) > abs(components[largestIndex]) {
         largestIndex = index
     }
 
     if components[largestIndex] < 0 {
-        for index in components.indices {
-            components[index].negate()
-        }
+        components = -components
     }
 
     let mask: UInt32 = 0x1FF
-    let scale = Float(mask) / sqrt(0.5)
+    let invSqrt2 = Float(0.5).squareRoot()
+    let scale = Float(mask) / invSqrt2
     var packed = UInt32(largestIndex) << 30
     var shift: UInt32 = 0
 
     for index in stride(from: 3, through: 0, by: -1) where index != largestIndex {
-        let component = min(abs(components[index]), sqrt(0.5))
+        let component = min(abs(components[index]), invSqrt2)
         let magnitude = UInt32((component * scale).rounded())
         let sign: UInt32 = components[index] < 0 ? 1 : 0
         packed |= ((sign << 9) | min(magnitude, mask)) << shift
         shift += 10
     }
 
-    var littleEndian = packed.littleEndian
-    return withUnsafeBytes(of: &littleEndian) { Array($0) }
+    return packed
 }
 
 private func unpackQuaternionSmallestThreePacked(_ result: inout simd_quatf, _ packedValue: UInt32, _ c: CoordinateConverter) {

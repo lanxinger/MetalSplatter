@@ -1386,8 +1386,8 @@ final class SceneEditingController: ObservableObject {
         let dimensions = maskDimensions(for: size)
         var bytes = [UInt8](repeating: 0, count: dimensions.x * dimensions.y)
         let colorSpace = CGColorSpaceCreateDeviceGray()
-        let createdContext = bytes.withUnsafeMutableBytes { rawBuffer in
-            CGContext(
+        let didDraw = bytes.withUnsafeMutableBytes { rawBuffer -> Bool in
+            guard let context = CGContext(
                 data: rawBuffer.baseAddress,
                 width: dimensions.x,
                 height: dimensions.y,
@@ -1395,12 +1395,15 @@ final class SceneEditingController: ObservableObject {
                 bytesPerRow: dimensions.x,
                 space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.none.rawValue
-            )
+            ) else {
+                return false
+            }
+            context.translateBy(x: 0, y: CGFloat(dimensions.y))
+            context.scaleBy(x: 1, y: -1)
+            draw(context)
+            return true
         }
-        guard let context = createdContext else { return nil }
-        context.translateBy(x: 0, y: CGFloat(dimensions.y))
-        context.scaleBy(x: 1, y: -1)
-        draw(context)
+        guard didDraw else { return nil }
         return Data(bytes)
     }
 
@@ -2376,11 +2379,19 @@ struct MetalKitRendererView: ViewRepresentable {
             guard let renderer = renderer else { return }
             let location = gesture.location(in: gesture.view)
 
-            if shouldHandleMoveTransform, gesture.numberOfTouches <= 1 {
+            if editTransformActive || (shouldHandleMoveTransform && gesture.numberOfTouches <= 1) {
                 switch gesture.state {
+                case .ended:
+                    commitEditTransformIfNeeded()
+                case .cancelled, .failed:
+                    cancelEditTransformIfNeeded()
                 case .began:
                     beginEditTransformIfNeeded()
                 case .changed:
+                    if gesture.numberOfTouches > 1 {
+                        commitEditTransformIfNeeded()
+                        return
+                    }
                     let translation = gesture.translation(in: gesture.view)
                     let renderSize = gesture.view?.bounds.size ?? .zero
                     Task { [weak self, weak renderer] in
@@ -2393,10 +2404,6 @@ struct MetalKitRendererView: ViewRepresentable {
                             }
                         }
                     }
-                case .ended:
-                    commitEditTransformIfNeeded()
-                case .cancelled, .failed:
-                    cancelEditTransformIfNeeded()
                 default:
                     break
                 }
@@ -2617,7 +2624,7 @@ struct MetalKitRendererView: ViewRepresentable {
                 let currentRotation = renderer.rotation
                 let newRotation = Angle(radians: currentRotation.radians + Double(deltaX * sensitivity))
                 let currentVertical = renderer.verticalRotation
-                let newVertical = currentVertical - deltaY * sensitivity
+                let newVertical = max(-.pi / 2, min(.pi / 2, currentVertical - deltaY * sensitivity))
 
                 renderer.setUserRotation(newRotation, vertical: newVertical)
 

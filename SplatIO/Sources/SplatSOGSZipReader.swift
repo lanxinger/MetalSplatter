@@ -71,28 +71,45 @@ public class SplatSOGSZipReader: SplatSceneReader {
 
         // Resolve the extraction directory to a canonical path for comparison
         let canonicalExtractedPath = extractedURL.standardizedFileURL.path
+        let canonicalPrefix = canonicalExtractedPath.hasSuffix("/") ? canonicalExtractedPath : canonicalExtractedPath + "/"
+        let maxTotalUncompressedBytes: UInt64 = 1024 * 1024 * 1024 // 1 GB safety limit
+        var totalUncompressedBytes: UInt64 = 0
 
         for entry in archive {
-            // Zip Slip protection: validate entry path
-            let entryPath = entry.path
-
-            // Reject absolute paths
-            if entryPath.hasPrefix("/") {
-                throw SOGSZipError.unsafeEntryPath(entryPath)
+            // Zip Slip protection: reject symlinks and unsafe paths
+            if entry.type == .symlink {
+                throw SOGSZipError.unsafeEntryPath(entry.path)
             }
 
-            // Reject paths containing ".." that could escape the extraction directory
-            if entryPath.contains("..") {
+            let entryPath = entry.path
+
+            // Reject absolute paths and path traversal components
+            if entryPath.hasPrefix("/") || entryPath.contains("\\") {
+                throw SOGSZipError.unsafeEntryPath(entryPath)
+            }
+            let components = entryPath.split(separator: "/", omittingEmptySubsequences: false)
+            if components.contains("..") {
                 throw SOGSZipError.unsafeEntryPath(entryPath)
             }
 
             let entryURL = extractedURL.appendingPathComponent(entryPath)
 
-            // Final check: ensure the resolved path is still under the extraction directory
+            // Final check: ensure the resolved path is strictly under the extraction directory
             let canonicalEntryPath = entryURL.standardizedFileURL.path
-            guard canonicalEntryPath.hasPrefix(canonicalExtractedPath) else {
+            guard canonicalEntryPath.hasPrefix(canonicalPrefix) else {
                 throw SOGSZipError.unsafeEntryPath(entryPath)
             }
+
+            if entry.type == .directory {
+                try FileManager.default.createDirectory(at: entryURL, withIntermediateDirectories: true)
+                continue
+            }
+
+            let (newTotal, overflow) = totalUncompressedBytes.addingReportingOverflow(entry.uncompressedSize)
+            guard !overflow, newTotal <= maxTotalUncompressedBytes else {
+                throw SOGSZipError.failedToExtract
+            }
+            totalUncompressedBytes = newTotal
 
             // Create intermediate directories if needed
             let entryDirectory = entryURL.deletingLastPathComponent()

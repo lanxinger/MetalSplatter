@@ -113,11 +113,8 @@ public enum MortonOrder {
 
         let codes = computeMortonCodes(points, bounds: bounds)
 
-        // Create index array and sort by Morton code
-        var indices = Array(0..<points.count)
-        indices.sort { codes[$0] < codes[$1] }
-
-        return indices
+        // Use O(n) radix sort for large arrays (falls back to comparison sort for < 1000 points)
+        return radixSortIndices(codes, count: points.count)
     }
 
     /// Reorders an array of splat points according to Morton code ordering.
@@ -330,8 +327,7 @@ extension MortonOrder {
             return points
         }
 
-        var indices = Array(0..<points.count)
-        indices.sort { codes[$0] < codes[$1] }
+        let indices = radixSortIndices(codes, count: points.count)
 
         // Create initial sorted result
         var result = indices.map { points[$0] }

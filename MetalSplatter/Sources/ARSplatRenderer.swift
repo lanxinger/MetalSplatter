@@ -693,6 +693,8 @@ public class ARSplatRenderer: NSObject {
         // Get the inverse display transform to go from view coordinates to camera image coordinates
         let displayToCameraTransform = frame.displayTransform(for: interfaceOrientation, viewportSize: viewportSize).inverted()
         
+        guard viewportSize.width > 0 && viewportSize.height > 0 else { return nil }
+
         // Convert screen point to normalized coordinates [0,1] in view space
         let normalizedViewPoint = CGPoint(
             x: screenPoint.x / viewportSize.width,
@@ -715,10 +717,11 @@ public class ARSplatRenderer: NSObject {
         let fy = intrinsics[1][1]
         let cx = intrinsics[2][0]
         let cy = intrinsics[2][1]
+        guard abs(fx) > .ulpOfOne && abs(fy) > .ulpOfOne else { return nil }
         
-        // Convert to camera coordinate system (normalized device coordinates)
+        // Convert to ARKit camera space (+X right, +Y up, -Z forward; image Y increases downward)
         let x = (Float(imagePoint.x) - cx) / fx
-        let y = (Float(imagePoint.y) - cy) / fy
+        let y = -(Float(imagePoint.y) - cy) / fy
         let z: Float = -1.0  // Camera looks down negative Z
         
         let cameraDirection = SIMD3<Float>(x, y, z)
@@ -823,8 +826,10 @@ public class ARSplatRenderer: NSObject {
     }
     
     public func rotateSplat(by angle: Float, axis: SIMD3<Float>) {
-        let rotation = simd_quatf(angle: angle, axis: normalize(axis))
-        splatRotation = simd_mul(rotation, splatRotation)
+        let lenSq = simd_length_squared(axis)
+        guard lenSq > 1e-12 && lenSq.isFinite && angle.isFinite else { return }
+        let rotation = simd_quatf(angle: angle, axis: axis / lenSq.squareRoot())
+        splatRotation = simd_mul(rotation, splatRotation).normalized
         logVerbose("ARSplatRenderer: Rotated splat by \(angle) radians around \(axis)")
     }
     
@@ -870,38 +875,21 @@ public class ARSplatRenderer: NSObject {
     
     // MARK: - Metal 4 Adaptive Quality
 
-    /// Update rendering quality based on AR tracking confidence (Metal 4 GPU-driven)
+    /// Update rendering quality based on AR tracking confidence directly on CPU
+    /// (avoids a per-frame 1-thread GPU compute pass and async completion roundtrip)
     @available(iOS 26.0, *)
     private func updateAdaptiveQuality(commandBuffer: MTLCommandBuffer) {
-        guard let pipeline = adaptiveQualityPipeline,
-              let modeBuffer = renderModeBuffer else { return }
-
-        var confidence = trackingConfidence
-
-        // Dispatch adaptive quality compute kernel
-        guard let computeEncoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        computeEncoder.setComputePipelineState(pipeline)
-        computeEncoder.setBytes(&confidence, length: MemoryLayout<Float>.stride, index: 0)
-        computeEncoder.setBuffer(modeBuffer, offset: 0, index: 1)
-
-        let threadgroupSize = MTLSize(width: 1, height: 1, depth: 1)
-        let threadgroups = MTLSize(width: 1, height: 1, depth: 1)
-        computeEncoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadgroupSize)
-        computeEncoder.endEncoding()
-
-        // Read back the render mode decision
-        commandBuffer.addCompletedHandler { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self,
-                      let modeBuffer = self.renderModeBuffer else { return }
-                let modePointer = modeBuffer.contents().bindMemory(to: UInt32.self, capacity: 1)
-                let newMode = modePointer.pointee
-
-                if newMode != self.currentRenderMode {
-                    self.currentRenderMode = newMode
-                    self.applyRenderMode(newMode)
-                }
-            }
+        let newMode: UInt32
+        if trackingConfidence >= 0.8 {
+            newMode = 0
+        } else if trackingConfidence >= 0.4 {
+            newMode = 1
+        } else {
+            newMode = 2
+        }
+        if newMode != currentRenderMode {
+            currentRenderMode = newMode
+            applyRenderMode(newMode)
         }
     }
 

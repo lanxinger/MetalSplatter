@@ -50,10 +50,14 @@ extension Data {
             guard let baseAddress = inputPointer.bindMemory(to: Bytef.self).baseAddress else {
                 throw SplatFileFormatError.decompressionFailed
             }
+            guard let availIn = uInt(exactly: self.count) else {
+                throw SplatFileFormatError.decompressionFailed
+            }
             stream.next_in = UnsafeMutablePointer<Bytef>(mutating: baseAddress)
-            stream.avail_in = uInt(self.count)
+            stream.avail_in = availIn
 
-            let bufferSize = Swift.min(self.count > (10 * 1024 * 1024) ? (256 * 1024) : (128 * 1024), maxOutputSize + 1)
+            let maxChunk = self.count > (10 * 1024 * 1024) ? (256 * 1024) : (128 * 1024)
+            let bufferSize = maxOutputSize < maxChunk ? (maxOutputSize + 1) : maxChunk
             let buffer = UnsafeMutablePointer<Bytef>.allocate(capacity: bufferSize)
             defer { buffer.deallocate() }
 
@@ -65,8 +69,10 @@ extension Data {
 
                 status = inflate(&stream, Z_NO_FLUSH)
                 guard status != Z_NEED_DICT &&
+                      status != Z_STREAM_ERROR &&
                       status != Z_DATA_ERROR &&
-                      status != Z_MEM_ERROR else {
+                      status != Z_MEM_ERROR &&
+                      status != Z_VERSION_ERROR else {
                     throw SplatFileFormatError.decompressionFailed
                 }
 
@@ -94,8 +100,10 @@ private let Z_NO_FLUSH: Int32 = 0
 private let Z_OK: Int32 = 0
 private let Z_STREAM_END: Int32 = 1
 private let Z_NEED_DICT: Int32 = 2
+private let Z_STREAM_ERROR: Int32 = -2
 private let Z_DATA_ERROR: Int32 = -3
 private let Z_MEM_ERROR: Int32 = -4
+private let Z_VERSION_ERROR: Int32 = -6
 
 /// Import zlib functions
 @_silgen_name("inflateInit2_")

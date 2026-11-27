@@ -190,19 +190,23 @@ public struct SOGSBatchIterator {
         }
         
         // Extract label using WebPDecoder
-        let labelPixel = WebPDecoder.getPixelUInt8(from: data.sh_labels!, x: x, y: y)
+        guard let shLabels = data.sh_labels, let shCentroids = data.sh_centroids else { return [] }
+        let labelPixel = WebPDecoder.getPixelUInt8(from: shLabels, x: x, y: y)
         let n = Int(labelPixel.x) + Int(labelPixel.y) * 256
-        let u = (n % 64) * 15
+        let coeffsPerEntry = shCentroids.width / 64
+        guard coeffsPerEntry > 0 else { return [] }
+        let u = (n % 64) * coeffsPerEntry
         let v = n / 64
+        guard v < shCentroids.height else { return [] }
         
         var shCoeffs: [SIMD3<Float>] = []
-        shCoeffs.reserveCapacity(15)
+        shCoeffs.reserveCapacity(coeffsPerEntry)
         
-        // Read 15 consecutive texels from centroids using WebPDecoder
-        for i in 0..<15 {
+        // Read consecutive texels from centroids using WebPDecoder
+        for i in 0..<coeffsPerEntry {
             let centroidX = u + i
             let centroidY = v
-            let centroidPixel = WebPDecoder.getPixelFloat(from: data.sh_centroids!, x: centroidX, y: centroidY)
+            let centroidPixel = WebPDecoder.getPixelFloat(from: shCentroids, x: centroidX, y: centroidY)
             
             let coeff = SIMD3<Float>(
                 lerp(mins, maxs, centroidPixel.x),

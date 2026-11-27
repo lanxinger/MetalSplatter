@@ -38,7 +38,7 @@ public struct SplatScenePoint: Sendable {
         public var asLinearFloat: SIMD3<Float> {
             switch self {
             case let .sphericalHarmonic(sh):
-                Self.primarySphericalHarmonicToLinear(sh[0])
+                Self.primarySphericalHarmonicToLinear(sh.first ?? .zero)
             case let .linearFloat(value):
                 value
             case let .linearFloat256(value):
@@ -51,7 +51,7 @@ public struct SplatScenePoint: Sendable {
         public var asLinearFloat256: SIMD3<Float> {
             switch self {
             case let .sphericalHarmonic(sh):
-                Self.primarySphericalHarmonicToLinear(sh[0]) * 256
+                Self.primarySphericalHarmonicToLinear(sh.first ?? .zero) * 256
             case let .linearFloat(value):
                 value * 256
             case let .linearFloat256(value):
@@ -64,7 +64,7 @@ public struct SplatScenePoint: Sendable {
         public var asLinearUInt8: SIMD3<UInt8> {
             switch self {
             case let .sphericalHarmonic(sh):
-                (Self.primarySphericalHarmonicToLinear(sh[0]) * 256).asUInt8
+                (Self.primarySphericalHarmonicToLinear(sh.first ?? .zero) * 256).asUInt8
             case let .linearFloat(value):
                 (value * 256).asUInt8
             case let .linearFloat256(value):

@@ -417,20 +417,24 @@ public class FastSHSplatRenderer: SplatRenderer, @unchecked Sendable {
             paletteBuffer = nil
         }
 
-        // Create extended splat buffer with SH info
+        // Create extended splat buffer with SH info under a single lock acquisition
         try ensureSHBufferCapacity(splats.count)
-        
-        for (index, splat) in splats.enumerated() {
-            let baseSplat = Splat(splat)
-            let shIndex = palette.entryOfPoint[index]
-            let shDeg = shIndex != SHBandPalette.noEntry ? UInt16(degree) : 0
 
-            let splatSH = SplatSH(splat: baseSplat,
-                                   rotation: splat.rotation.normalized,
-                                   shIndex: shIndex,
-                                   shDegree: shDeg,
-                                   shDC: Self.storedDC(splat.color))
-            splatSHBuffer.append(splatSH)
+        splatSHBuffer.withLockedMutableValues { dst, capacity, count in
+            let writeCount = min(splats.count, capacity)
+            for index in 0..<writeCount {
+                let splat = splats[index]
+                let baseSplat = Splat(splat)
+                let shIndex = palette.entryOfPoint[index]
+                let shDeg = shIndex != SHBandPalette.noEntry ? UInt16(degree) : 0
+
+                dst[index] = SplatSH(splat: baseSplat,
+                                     rotation: splat.rotation.normalized,
+                                     shIndex: shIndex,
+                                     shDegree: shDeg,
+                                     shDC: Self.storedDC(splat.color))
+            }
+            count = writeCount
         }
         // Publish and acknowledge only a completely built palette and splat buffer.
         shPaletteBuffer = paletteBuffer
@@ -492,10 +496,14 @@ public class FastSHSplatRenderer: SplatRenderer, @unchecked Sendable {
     
     private func ensureSHBufferCapacity(_ capacity: Int) throws {
         if splatSHBuffer.capacity < capacity {
+            let previous = splatSHBuffer
             splatSHBuffer = try splatSHBufferPool.acquire(minimumCapacity: capacity)
+            splatSHBufferPool.release(previous)
         }
         if splatSHBufferPrime.capacity < capacity {
+            let previousPrime = splatSHBufferPrime
             splatSHBufferPrime = try splatSHBufferPool.acquire(minimumCapacity: capacity)
+            splatSHBufferPool.release(previousPrime)
         }
         splatSHBuffer.count = 0
         splatSHBufferPrime.count = 0
@@ -639,6 +647,7 @@ extension FastSHSplatRenderer {
         }
 
         let drawCount = renderableSplatCountForCurrentEditState
+        guard drawCount > 0 else { return }
         let indexedCount = min(drawCount, Constants.maxIndexedSplatCount)
         let instanceCount = (drawCount + indexedCount - 1) / indexedCount
 
@@ -646,8 +655,11 @@ extension FastSHSplatRenderer {
         let requiredIndexCount = indexedCount * 6
         if indexBuffer.count < requiredIndexCount {
             if indexBuffer.capacity < requiredIndexCount {
-                indexBufferPool.release(indexBuffer)
+                let previousIndexBuffer = indexBuffer
                 indexBuffer = try indexBufferPool.acquire(minimumCapacity: requiredIndexCount)
+                commandBuffer.addCompletedHandler { [weak self] _ in
+                    self?.indexBufferPool.release(previousIndexBuffer)
+                }
             }
             indexBuffer.count = requiredIndexCount
             for i in 0..<indexedCount {
@@ -673,11 +685,11 @@ extension FastSHSplatRenderer {
 
         if shouldDrawSelectionOutline,
            let selectionOutlinePipelineState,
-           let selectionOutlineDepthState {
+           let activeSelectionOutlineDepthState = selectionOutlineDepthState(for: viewports) {
             // The outline vertex shader consumes the base Splat layout.
             renderEncoder.setVertexBuffer(activeSplatBufferForRendering.buffer, offset: 0, index: BufferIndex.splat.rawValue)
             renderEncoder.setRenderPipelineState(selectionOutlinePipelineState)
-            renderEncoder.setDepthStencilState(selectionOutlineDepthState)
+            renderEncoder.setDepthStencilState(activeSelectionOutlineDepthState)
             renderEncoder.drawIndexedPrimitives(
                 type: .triangle,
                 indexCount: requiredIndexCount,

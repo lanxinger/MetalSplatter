@@ -62,7 +62,11 @@ public final class SOGSV2SceneWriter: SplatSceneWriter {
 
     public func write(_ points: [SplatScenePoint]) throws {
         try SplatDataValidator.validatePoints(points)
-        self.points = points
+        if self.points == nil {
+            self.points = points
+        } else {
+            self.points?.append(contentsOf: points)
+        }
     }
 
     public func close() throws {
@@ -170,35 +174,44 @@ public final class SOGSV2SceneWriter: SplatSceneWriter {
     }
 
     private func buildMeansTextures(from points: [QuantizedPoint], dimensions: TextureDimensions) -> (lowerBytes: Data, upperBytes: Data, mins: [Float], maxs: [Float]) {
-        let mins: [Float] = [
-            points.map { $0.positionEncoded.x }.min() ?? 0,
-            points.map { $0.positionEncoded.y }.min() ?? 0,
-            points.map { $0.positionEncoded.z }.min() ?? 0
-        ]
-        let maxs: [Float] = [
-            points.map { $0.positionEncoded.x }.max() ?? 0,
-            points.map { $0.positionEncoded.y }.max() ?? 0,
-            points.map { $0.positionEncoded.z }.max() ?? 0
-        ]
+        var minVec = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var maxVec = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        if points.isEmpty {
+            minVec = .zero
+            maxVec = .zero
+        } else {
+            for point in points {
+                minVec = simd_min(minVec, point.positionEncoded)
+                maxVec = simd_max(maxVec, point.positionEncoded)
+            }
+        }
+        let mins: [Float] = [minVec.x, minVec.y, minVec.z]
+        let maxs: [Float] = [maxVec.x, maxVec.y, maxVec.z]
 
         var lowerBytes = Data(repeating: 0, count: dimensions.byteCount)
         var upperBytes = Data(repeating: 0, count: dimensions.byteCount)
 
-        for (index, point) in points.enumerated() {
-            let encoded = point.positionEncoded
-            let quantized = [
-                Self.quantizePositionComponent(encoded.x, minValue: mins[0], maxValue: maxs[0]),
-                Self.quantizePositionComponent(encoded.y, minValue: mins[1], maxValue: maxs[1]),
-                Self.quantizePositionComponent(encoded.z, minValue: mins[2], maxValue: maxs[2])
-            ]
+        lowerBytes.withUnsafeMutableBytes { loRaw in
+            upperBytes.withUnsafeMutableBytes { hiRaw in
+                guard let loPtr = loRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let hiPtr = hiRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                for (index, point) in points.enumerated() {
+                    let encoded = point.positionEncoded
+                    let qx = Self.quantizePositionComponent(encoded.x, minValue: minVec.x, maxValue: maxVec.x)
+                    let qy = Self.quantizePositionComponent(encoded.y, minValue: minVec.y, maxValue: maxVec.y)
+                    let qz = Self.quantizePositionComponent(encoded.z, minValue: minVec.z, maxValue: maxVec.z)
 
-            let baseOffset = index * 4
-            for componentIndex in 0..<3 {
-                lowerBytes[baseOffset + componentIndex] = UInt8(quantized[componentIndex] & 0xFF)
-                upperBytes[baseOffset + componentIndex] = UInt8(quantized[componentIndex] >> 8)
+                    let baseOffset = index * 4
+                    loPtr[baseOffset + 0] = UInt8(qx & 0xFF)
+                    hiPtr[baseOffset + 0] = UInt8(qx >> 8)
+                    loPtr[baseOffset + 1] = UInt8(qy & 0xFF)
+                    hiPtr[baseOffset + 1] = UInt8(qy >> 8)
+                    loPtr[baseOffset + 2] = UInt8(qz & 0xFF)
+                    hiPtr[baseOffset + 2] = UInt8(qz >> 8)
+                    loPtr[baseOffset + 3] = 255
+                    hiPtr[baseOffset + 3] = 255
+                }
             }
-            lowerBytes[baseOffset + 3] = 255
-            upperBytes[baseOffset + 3] = 255
         }
 
         return (lowerBytes, upperBytes, mins, maxs)
@@ -486,7 +499,10 @@ public final class SOGSV2SceneWriter: SplatSceneWriter {
     }
 
     private static func paddedSphericalHarmonics(_ coefficients: [SIMD3<Float>], count: Int) -> [SIMD3<Float>] {
-        if coefficients.count >= count {
+        if coefficients.count == count {
+            return coefficients
+        }
+        if coefficients.count > count {
             return Array(coefficients.prefix(count))
         }
         return coefficients + Array(repeating: .zero, count: count - coefficients.count)
@@ -518,18 +534,19 @@ public final class SOGSV2SceneWriter: SplatSceneWriter {
     }
 
     private static func encodeQuaternion(_ quaternion: simd_quatf) -> (UInt8, UInt8, UInt8, UInt8) {
-        let normalized = quaternion.normalized
-        var components = [normalized.real, normalized.imag.x, normalized.imag.y, normalized.imag.z]
+        let lenSq = simd_length_squared(quaternion.vector)
+        let normalized = (lenSq > 1e-12 && lenSq.isFinite)
+            ? quaternion.normalized
+            : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        var components = SIMD4<Float>(normalized.real, normalized.imag.x, normalized.imag.y, normalized.imag.z)
 
         var maxIndex = 0
-        for index in 1..<components.count where abs(components[index]) > abs(components[maxIndex]) {
+        for index in 1..<4 where abs(components[index]) > abs(components[maxIndex]) {
             maxIndex = index
         }
 
         if components[maxIndex] < 0 {
-            for index in components.indices {
-                components[index].negate()
-            }
+            components = -components
         }
 
         let alpha = UInt8(maxIndex + 252)
