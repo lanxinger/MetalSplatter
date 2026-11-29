@@ -614,12 +614,17 @@ public class ARSplatRenderer: NSObject {
             logVerbose("ARSplatRenderer: No AR frame available for tap-to-place")
             return
         }
+
+        guard let direction = screenPointToWorldDirection(screenPoint, frame: frame, viewportSize: viewportSize) else {
+            logVerbose("ARSplatRenderer: Unable to compute world direction for screen point \(screenPoint) in viewport \(viewportSize)")
+            return
+        }
         
         // Use raycast for more accurate placement (iOS 13+)
         // First try horizontal planes (most common for object placement)
         var raycastQuery = ARRaycastQuery(
             origin: frame.camera.transform.columns.3.xyz,
-            direction: screenPointToWorldDirection(screenPoint, frame: frame, viewportSize: viewportSize),
+            direction: direction,
             allowing: .existingPlaneGeometry,
             alignment: .horizontal
         )
@@ -640,7 +645,7 @@ public class ARSplatRenderer: NSObject {
         // Try vertical planes (walls)
         raycastQuery = ARRaycastQuery(
             origin: frame.camera.transform.columns.3.xyz,
-            direction: screenPointToWorldDirection(screenPoint, frame: frame, viewportSize: viewportSize),
+            direction: direction,
             allowing: .existingPlaneGeometry,
             alignment: .vertical
         )
@@ -661,7 +666,7 @@ public class ARSplatRenderer: NSObject {
         // Try estimated planes if no existing geometry
         raycastQuery = ARRaycastQuery(
             origin: frame.camera.transform.columns.3.xyz,
-            direction: screenPointToWorldDirection(screenPoint, frame: frame, viewportSize: viewportSize),
+            direction: direction,
             allowing: .estimatedPlane,
             alignment: .horizontal
         )
@@ -680,20 +685,19 @@ public class ARSplatRenderer: NSObject {
         }
         
         // Final fallback: place along ray at fixed distance
-        let direction = screenPointToWorldDirection(screenPoint, frame: frame, viewportSize: viewportSize)
         splatPosition = frame.camera.transform.columns.3.xyz + normalize(direction) * 1.5
         hasBeenPlaced = true
         logVerbose("ARSplatRenderer: ⚠️ No surface found, placed splat along ray at: \(splatPosition)")
     }
     
-    private func screenPointToWorldDirection(_ screenPoint: CGPoint, frame: ARFrame, viewportSize: CGSize) -> SIMD3<Float> {
+    private func screenPointToWorldDirection(_ screenPoint: CGPoint, frame: ARFrame, viewportSize: CGSize) -> SIMD3<Float>? {
+        guard viewportSize.width > 0 && viewportSize.height > 0 else { return nil }
+
         // Use the same transformation as ARBackgroundRenderer but in reverse
         let interfaceOrientation = getInterfaceOrientation()
         
         // Get the inverse display transform to go from view coordinates to camera image coordinates
         let displayToCameraTransform = frame.displayTransform(for: interfaceOrientation, viewportSize: viewportSize).inverted()
-        
-        guard viewportSize.width > 0 && viewportSize.height > 0 else { return nil }
 
         // Convert screen point to normalized coordinates [0,1] in view space
         let normalizedViewPoint = CGPoint(
